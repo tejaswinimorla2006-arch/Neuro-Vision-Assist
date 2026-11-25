@@ -12,6 +12,7 @@ Distance tracking and step detection are handled entirely by NavigationMonitor
 
 import threading
 from enum import Enum, auto
+from typing import Optional
 
 
 class NavState(Enum):
@@ -66,12 +67,12 @@ class NavigationState:
             return max(0.0, round(self._segment_dist - self._walked_dist, 2))
 
     @property
-    def current_node(self) -> str | None:
+    def current_node(self) -> Optional[str]:
         with self._lock:
             return self._current_node
 
     @property
-    def destination(self) -> str | None:
+    def destination(self) -> Optional[str]:
         with self._lock:
             return self._destination
 

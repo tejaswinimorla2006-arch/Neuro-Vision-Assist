@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
+from typing import Optional
 
 
 class MapboxError(Exception):
@@ -53,7 +54,7 @@ def _token() -> str:
     return token
 
 
-def search_destination(query: str, latitude: float, longitude: float) -> MapboxDestination | None:
+def search_destination(query: str, latitude: float, longitude: float) -> Optional[MapboxDestination]:
     token = _token()
     params = urlencode({
         "q": query,
@@ -86,7 +87,7 @@ def search_destination(query: str, latitude: float, longitude: float) -> MapboxD
     return MapboxDestination(name, address, float(coordinates[1]), float(coordinates[0]))
 
 
-def reverse_geocode(latitude: float, longitude: float) -> str | None:
+def reverse_geocode(latitude: float, longitude: float) -> Optional[str]:
     token = _token()
     params = urlencode({
         "longitude": longitude,

@@ -10,6 +10,7 @@ Read by    : vision_reasoner.py, chat_interface.py, chatbot.py, guidance.py
 
 import time
 import threading
+from typing import Optional
 
 _lock = threading.Lock()
 
@@ -162,7 +163,7 @@ def _safe_direction(blocked: set) -> str:
     return "forward"
 
 
-def _walkable_distance(objects: list) -> float | None:
+def _walkable_distance(objects: list) -> Optional[float]:
     center_objects = [
         o for o in objects
         if o["position"] in ("center", "front left", "front right")

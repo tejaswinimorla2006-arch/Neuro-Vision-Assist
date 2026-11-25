@@ -9,6 +9,7 @@ Loads campus_graph.json and exposes:
 
 import json
 import os
+from typing import Optional
 
 _JSON_PATH = os.path.join(os.path.dirname(__file__), "campus_graph.json")
 
@@ -37,7 +38,7 @@ def _load():
 NODES, GRAPH, ALIASES, GPS_FENCE = _load()
 
 
-def resolve(name: str) -> str | None:
+def resolve(name: str) -> Optional[str]:
     """
     Resolve a user-typed name to a node_id.
     Tries: exact node_id → exact label match → alias → partial label match.

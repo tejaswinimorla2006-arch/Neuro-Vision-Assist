@@ -16,6 +16,7 @@ class PhoneSensorTracker(
     private val accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
     private val magnetometer = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+    private val stepCounter = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
     private val gravityValues = FloatArray(3)
     private val magneticValues = FloatArray(3)
     private val rotationMatrix = FloatArray(9)
@@ -28,18 +29,23 @@ class PhoneSensorTracker(
     private var lastAccel: VectorReading? = null
     private var lastGyro: VectorReading? = null
     private var currentHeading: Float? = null
+    private var lastStepCounter: Long? = null
 
     fun start(displayRotation: Int) {
+        sensorManager.unregisterListener(this)
+        hasGravity = false
+        hasMagneticField = false
         this.displayRotation = displayRotation
         val availability = mutableListOf<String>()
         register(accelerometer, "accelerometer", availability)
         register(gyroscope, "gyroscope", availability)
         register(magnetometer, "magnetometer", availability)
+        register(stepCounter, "phone step counter", availability)
 
         onReadings {
             copy(
                 sensorStatus = if (availability.isEmpty()) {
-                    "Accelerometer, gyroscope, and magnetometer active"
+                    "Phone step counter and compass sensors active"
                 } else {
                     "Unavailable or inaccessible: ${availability.joinToString() }"
                 },
@@ -55,30 +61,40 @@ class PhoneSensorTracker(
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        val reading = VectorReading(event.values[0], event.values[1], event.values[2])
-        val nowNanos = event.timestamp
-
         when (event.sensor.type) {
             Sensor.TYPE_ACCELEROMETER -> {
+                val reading = VectorReading(event.values[0], event.values[1], event.values[2])
                 event.values.copyInto(gravityValues)
                 hasGravity = true
                 lastAccel = reading
                 onReadings { copy(accelerometer = reading) }
                 updateHeading(displayRotation)
-                movementDetector.processSensors(reading, lastGyro, currentHeading, nowNanos)
+                movementDetector.processSensors(reading, lastGyro, currentHeading)
             }
 
             Sensor.TYPE_GYROSCOPE -> {
+                val reading = VectorReading(event.values[0], event.values[1], event.values[2])
                 lastGyro = reading
                 onReadings { copy(gyroscope = reading) }
-                movementDetector.processSensors(lastAccel, reading, currentHeading, nowNanos)
+                movementDetector.processSensors(lastAccel, reading, currentHeading)
             }
 
             Sensor.TYPE_MAGNETIC_FIELD -> {
+                val reading = VectorReading(event.values[0], event.values[1], event.values[2])
                 event.values.copyInto(magneticValues)
                 hasMagneticField = true
                 onReadings { copy(magnetometer = reading) }
                 updateHeading(displayRotation)
+            }
+
+            Sensor.TYPE_STEP_COUNTER -> {
+                val cumulativeCount = event.values[0].toLong()
+                val previousCount = lastStepCounter
+                lastStepCounter = cumulativeCount
+                if (previousCount != null && cumulativeCount >= previousCount) {
+                    val newSteps = (cumulativeCount - previousCount).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    movementDetector.processStepCount(newSteps)
+                }
             }
         }
     }

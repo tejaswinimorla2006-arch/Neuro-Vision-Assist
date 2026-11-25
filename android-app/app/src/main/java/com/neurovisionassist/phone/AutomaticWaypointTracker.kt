@@ -88,7 +88,7 @@ class AutomaticWaypointTracker(
         val newWalkedOnStep = routePlanner.distanceWalkedOnCurrentStep + stepLength
         val targetDistance = currentStep.distanceMeters
 
-        val reachedWaypoint = targetDistance > 0f && (newWalkedOnStep >= targetDistance || (targetDistance - newWalkedOnStep) <= 0.35f)
+        val reachedWaypoint = targetDistance > 0f && newWalkedOnStep >= targetDistance
 
         val rawHeading = uiState.headingDegrees
         val currentHeading = if (rawHeading != null) ((rawHeading + routePlanner.mapHeadingOffsetDegrees) % 360f + 360f) % 360f else null
@@ -97,8 +97,9 @@ class AutomaticWaypointTracker(
             val nextIndex = currentIndex + 1
             val nextStep = steps.getOrNull(nextIndex)
             val isFinalDestination = nextIndex >= steps.size - 1
-
-            val remainingDist = calculateRemainingDistance(steps, nextIndex, 0f)
+            val distanceOverflow = (newWalkedOnStep - targetDistance).coerceAtLeast(0f)
+            val carriedDistance = if (isFinalDestination) 0f else distanceOverflow
+            val remainingDist = calculateRemainingDistance(steps, nextIndex, carriedDistance)
 
             Log.d(
                 TAG,
@@ -111,7 +112,7 @@ class AutomaticWaypointTracker(
                 copy(
                     routePlanner = routePlanner.copy(
                         currentStepIndex = nextIndex,
-                        distanceWalkedOnCurrentStep = 0f,
+                        distanceWalkedOnCurrentStep = carriedDistance,
                         remainingRouteDistanceMeters = remainingDist,
                         isNavigating = !isFinalDestination,
                         expectedHeadingDegrees = nextStep?.headingDegrees,
@@ -133,6 +134,12 @@ class AutomaticWaypointTracker(
                     nextLocation = steps.getOrNull(nextIndex + 1)?.targetNodeName ?: route.destinationNode.name,
                     heading = currentHeading,
                     expectedHeading = nextStep?.headingDegrees,
+                    routeId = routePlanner.routeId,
+                    currentStepIndex = nextIndex,
+                    distanceWalkedOnCurrentStep = carriedDistance,
+                    travelledDistanceMeters = route.totalDistanceMeters - remainingDist,
+                    isNavigating = !isFinalDestination,
+                    isPaused = false,
                 ),
             )
         } else {
@@ -157,6 +164,12 @@ class AutomaticWaypointTracker(
                     nextLocation = steps.getOrNull(currentIndex + 1)?.targetNodeName ?: route.destinationNode.name,
                     heading = currentHeading,
                     expectedHeading = currentStep.headingDegrees,
+                    routeId = routePlanner.routeId,
+                    currentStepIndex = currentIndex,
+                    distanceWalkedOnCurrentStep = newWalkedOnStep,
+                    travelledDistanceMeters = route.totalDistanceMeters - remainingDist,
+                    isNavigating = true,
+                    isPaused = false,
                 ),
             )
         }

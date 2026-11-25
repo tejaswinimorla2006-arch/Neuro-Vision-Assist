@@ -1,6 +1,11 @@
-opencv-python
-smbus2
-pyserial
-pynmea2
-pyttsx3
-ultralytics
+numpy==1.26.4
+opencv-python==4.8.1.78
+smbus2==0.4.3
+pyserial==3.5
+pynmea2==1.19.0
+pyttsx3==2.90
+ultralytics>=8.3.0
+requests==2.32.3
+SpeechRecognition==3.10.4
+PyAudio==0.2.14
+Flask>=2.0.0

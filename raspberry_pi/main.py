@@ -12,6 +12,7 @@ Input flow (navigation ACTIVE):
 """
 
 import os
+from typing import Optional
 
 HEADLESS = False
 if not HEADLESS:
@@ -39,7 +40,7 @@ from campus_nav.gps_manager           import GPSManager
 from indoor_nav.navigation_controller import IndoorNavController
 
 # ── Indoor nav controller (module-level so IMU thread can reach it) ────────────
-_indoor_nav: IndoorNavController | None = None
+_indoor_nav: Optional[IndoorNavController] = None
 
 # ── Shared state ───────────────────────────────────────────────────────────────
 _lock  = threading.Lock()

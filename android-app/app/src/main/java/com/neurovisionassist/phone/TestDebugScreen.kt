@@ -150,6 +150,42 @@ fun TestDebugScreen(
                         Text(routeState.lastPiResponse, color = accent, fontSize = 11.sp)
                     }
 
+                    // Phone HTTP Server Card (curl interface)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(panel, RoundedCornerShape(8.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text("PHONE HTTP SERVER (curl Interface)", color = quiet, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        DebugRow("Server Status", routeState.phoneServerStatus)
+                        DebugRow("Phone IP", routeState.phoneIpAddress)
+                        DebugRow("Port", routeState.phoneServerPort.toString())
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text("Raspberry Pi curl commands:", color = quiet, fontSize = 10.sp)
+                        Text(
+                            "Start navigation:\ncurl -X POST http://${routeState.phoneIpAddress}:${routeState.phoneServerPort}/navigate \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"start\":\"Student Lounge\",\"destination\":\"LH-206\"}'",
+                            color = accent,
+                            fontSize = 9.5.sp,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            "Stream commands (real-time):\ncurl -N http://${routeState.phoneIpAddress}:${routeState.phoneServerPort}/events",
+                            color = accent,
+                            fontSize = 9.5.sp,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            "Get current status:\ncurl http://${routeState.phoneIpAddress}:${routeState.phoneServerPort}/status",
+                            color = accent,
+                            fontSize = 9.5.sp,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        )
+                    }
+
                     // Navigation State Debug Card
                     Column(
                         modifier = Modifier

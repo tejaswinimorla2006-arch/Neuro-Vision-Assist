@@ -15,6 +15,7 @@ To add a new floor: pass a different map module — no changes needed here.
 """
 
 import heapq
+from typing import Optional
 
 
 def _build_graph(floor_map) -> dict:
@@ -47,7 +48,7 @@ def _build_graph(floor_map) -> dict:
     return graph
 
 
-def resolve(floor_map, name: str) -> str | None:
+def resolve(floor_map, name: str) -> Optional[str]:
     """
     Resolve a spoken/typed name to a node_id.
     Order: exact node_id → exact label → alias → partial label.
@@ -119,7 +120,7 @@ def plan(floor_map, start: str, end: str) -> tuple[list[str], float]:
     return path, round(dist[end], 4)
 
 
-def get_edge(floor_map, src: str, dst: str) -> dict | None:
+def get_edge(floor_map, src: str, dst: str) -> Optional[dict]:
     """Return the edge dict between two adjacent nodes, or None."""
     graph = _build_graph(floor_map)
     for e in graph.get(src, []):

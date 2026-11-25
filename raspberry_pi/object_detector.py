@@ -146,6 +146,8 @@ def _inference_loop():
         if not triggered:
             continue
         _pending_event.clear()
+        if not _infer_running:
+            break
 
         with _infer_lock:
             frame = _pending_frame
@@ -188,6 +190,12 @@ def start_inference_thread():
 def stop_inference_thread():
     global _infer_running
     _infer_running = False
+    _pending_event.set()
+    thread = _infer_thread
+    if thread and thread is not threading.current_thread():
+        thread.join(timeout=10)
+        if thread.is_alive():
+            print("[WARN] YOLO inference thread did not stop within 10 seconds.")
 
 
 def submit_frame(frame):

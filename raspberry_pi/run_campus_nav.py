@@ -41,37 +41,32 @@ class _VoiceMicrophoneUnavailable(Exception):
     pass
 
 
-def _pipewire_microphone_source():
-    if not shutil.which("wpctl"):
+def _pulseaudio_microphone_source():
+    """Return the laptop audio monitor source exposed by PulseAudio."""
+    if not shutil.which("pactl"):
         return None
+
     try:
         result = subprocess.run(
-            ["wpctl", "status", "--name"],
+            ["pactl", "list", "short", "sources"],
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=3,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+
     if result.returncode != 0:
         return None
 
-    microphone_mac = re.sub(r"[^0-9a-f]", "", _VOICE_MICROPHONE_MAC.lower())
     for line in result.stdout.splitlines():
-        line = line.strip().lstrip("│").strip()
-        match = re.match(r"(?:\*\s*)?\d+\.\s+(\S+)", line)
-        if not match:
-            continue
-        source_name = match.group(1)
-        if not source_name.startswith("bluez_input."):
-            continue
-        source_mac = re.sub(r"[^0-9a-f]", "", source_name.split(".", 1)[1].lower())
-        if microphone_mac in source_mac:
-            return source_name
-    return None
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == "laptop_mic.monitor":
+            return fields[1]
 
+    return None
 
 def _wav_audio_state(wav_file):
     try:
@@ -95,122 +90,166 @@ def _wav_audio_state(wav_file):
     return (total_squared / sample_count) ** 0.5 >= 100
 
 
-def _stop_pw_record(process):
+def _stop_parec(process):
+    """Stop parec cleanly so it can finish writing the WAV header."""
     if process.poll() is not None:
         return
+
     try:
         process.send_signal(signal.SIGINT)
-        process.wait(timeout=2)
-        return
+        process.wait(timeout=3)
     except (OSError, subprocess.TimeoutExpired):
-        pass
-    try:
-        process.terminate()
-        process.wait(timeout=1)
-        return
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    try:
-        process.kill()
-        process.wait(timeout=1)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+        try:
+            process.terminate()
+            process.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                process.kill()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
 
-def _record_pipewire_wav(wav_file, source_name):
+def _record_pulseaudio_wav(wav_file, source_name):
+    """Record mono 16 kHz PCM from the PulseAudio monitor using parec."""
+    if not shutil.which("parec"):
+        print("[VOICE] parec is not installed.")
+        return False
+
+    command = [
+        "parec",
+        f"--device={source_name}",
+        "--format=s16le",
+        "--rate=16000",
+        "--channels=1",
+        "--file-format=wav",
+        wav_file,
+    ]
+
     process = None
-    recording_window_elapsed = False
     try:
-        if not shutil.which("pw-record"):
-            return False
         process = subprocess.Popen(
-            [
-                "pw-record", "--target", source_name,
-                "--rate", "16000", "--channels", "1", "--format", "s16",
-                wav_file,
-            ],
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
         )
+
         try:
             process.wait(timeout=_VOICE_RECORD_SECONDS)
+            # parec should keep recording until interrupted. If it exits
+            # early, surface its actual error rather than reporting silence.
+            error = process.stderr.read().strip() if process.stderr else ""
+            if process.returncode not in (0, -signal.SIGINT):
+                print(f"[VOICE] parec stopped unexpectedly: {error or process.returncode}")
+                return False
         except subprocess.TimeoutExpired:
-            recording_window_elapsed = True
+            _stop_parec(process)
+            if process.stderr:
+                process.stderr.close()
+
+        return _wav_audio_state(wav_file) is not None
+
     except KeyboardInterrupt:
         raise
-    except Exception:
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"[VOICE] Could not start audio recording: {error}")
         return False
     finally:
-        if process is not None:
-            _stop_pw_record(process)
-    return recording_window_elapsed and _wav_audio_state(wav_file) is not None
+        if process is not None and process.poll() is None:
+            _stop_parec(process)
 
 
 def get_voice_input(prompt="[VOICE] Speak your destination or command..."):
     print(prompt)
+
     try:
         import speech_recognition as sr
 
         recognizer = sr.Recognizer()
         recognizer.operation_timeout = 8
+
         for attempt in range(_VOICE_MAX_ATTEMPTS):
             wav_file = None
             try:
-                source_name = _pipewire_microphone_source()
+                source_name = _pulseaudio_microphone_source()
                 if source_name is None:
-                    raise _VoiceMicrophoneUnavailable
+                    raise _VoiceMicrophoneUnavailable(
+                        "PulseAudio source laptop_mic.monitor was not found"
+                    )
+
                 file_descriptor, wav_file = tempfile.mkstemp(
                     prefix="neuro-voice-", suffix=".wav"
                 )
                 os.close(file_descriptor)
-                if not _record_pipewire_wav(wav_file, source_name):
-                    raise _VoiceMicrophoneUnavailable
-                if _pipewire_microphone_source() != source_name:
-                    raise _VoiceMicrophoneUnavailable
+
+                if not _record_pulseaudio_wav(wav_file, source_name):
+                    raise _VoiceMicrophoneUnavailable(
+                        "parec could not record from laptop_mic.monitor"
+                    )
+
+                # Confirm the source still exists after recording.
+                if _pulseaudio_microphone_source() != source_name:
+                    raise _VoiceMicrophoneUnavailable(
+                        "PulseAudio microphone source disappeared"
+                    )
 
                 audio_state = _wav_audio_state(wav_file)
                 if audio_state is None:
-                    raise _VoiceMicrophoneUnavailable
+                    raise _VoiceMicrophoneUnavailable(
+                        "Recording is not a valid 16 kHz mono WAV"
+                    )
                 if not audio_state:
-                    print("[VOICE] No speech detected.")
+                    print("[VOICE] No speech detected. Please speak clearly.")
                     return ""
+
                 with sr.AudioFile(wav_file) as source:
                     audio = recognizer.record(source)
+
                 text = recognizer.recognize_google(audio)
                 print(f"[VOICE] You said: {text}")
                 return text.strip()
-            except _VoiceMicrophoneUnavailable:
+
+            except _VoiceMicrophoneUnavailable as error:
+                print(f"[VOICE] Microphone unavailable: {error}")
                 if attempt + 1 < _VOICE_MAX_ATTEMPTS:
-                    print("[VOICE] Microphone unavailable. Retrying...")
+                    print("[VOICE] Retrying...")
                     time.sleep(_VOICE_RETRY_DELAY_S)
                     continue
-                print("[VOICE] Microphone unavailable. Please try again.")
+                print("[VOICE] Please check the laptop sender and Pi receiver.")
                 return ""
+
             except sr.UnknownValueError:
-                print("[VOICE] Could not understand speech.")
+                print("[VOICE] Could not understand speech. Please try again.")
                 return ""
-            except sr.RequestError:
-                print("[VOICE] Speech recognition error.")
+
+            except sr.RequestError as error:
+                print(f"[VOICE] Speech recognition service error: {error}")
                 return ""
+
             except KeyboardInterrupt:
                 raise
+
             except Exception as error:
                 message = " ".join(str(error).split())[:200]
                 print(f"[VOICE] Error: {message}")
                 return ""
+
             finally:
                 if wav_file is not None:
                     try:
                         os.unlink(wav_file)
                     except FileNotFoundError:
                         pass
+
     except KeyboardInterrupt:
         raise
     except Exception as error:
         message = " ".join(str(error).split())[:200]
         print(f"[VOICE] Error: {message}")
         return ""
+
     return ""
 
 def main():

@@ -4,9 +4,10 @@ import json
 import os
 
 from flask import Flask, jsonify, request, send_file
+from werkzeug.serving import make_server
 
 from campus_nav.gps_manager import GPSManager
-from config import GPS_PHONE_FIX_FILE
+from config import GPS_PHONE_FIX_FILE, GPS_RECEIVER_HOST, GPS_RECEIVER_PORT
 
 
 app = Flask(__name__)
@@ -23,16 +24,16 @@ def _ensure_certificate():
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
         "-keyout", str(_private_key), "-out", str(_certificate),
         "-days", "3650", "-subj", "/CN=neuro-vision-assist",
-        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:192.168.152.202",
+        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:10.154.163.126",
     ], check=True)
 
 
-@app.get("/")
+@app.route("/")
 def sender_page():
     return send_file(_sender_page, mimetype="text/html")
 
 
-@app.post("/gps")
+@app.route("/gps", methods=["POST"])
 def receive_gps():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
@@ -53,7 +54,7 @@ def receive_gps():
     return jsonify(accepted=True)
 
 
-@app.post("/nav")
+@app.route("/nav", methods=["POST"])
 def receive_navigation():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
@@ -67,11 +68,11 @@ def receive_navigation():
 
     print(f"[NAV RECEIVER] Event: {nav_type} | Instruction: '{instruction}' | Remaining: {payload.get('distance_remaining')}m")
 
-    # Speak navigation instructions using existing Pi speak() function
+    # Speak navigation instructions via audio bridge (laptop earbuds)
     if instruction and isinstance(instruction, str) and instruction.strip():
         try:
-            from main import speak
-            speak(instruction.strip())
+            from audio_bridge import speak as bridge_speak
+            bridge_speak(instruction.strip())
         except Exception as err:
             print(f"[NAV RECEIVER] Note: speak() call exception: {err}")
 
@@ -88,7 +89,7 @@ def receive_navigation():
     return jsonify(accepted=True, status="Message received", type=nav_type)
 
 
-@app.get("/nav")
+@app.route("/nav", methods=["GET"])
 def get_navigation_status():
     nav_state_file = "/tmp/neuro_vision_phone_nav.json"
     if os.path.exists(nav_state_file):
@@ -103,5 +104,19 @@ def get_navigation_status():
 
 if __name__ == "__main__":
     _ensure_certificate()
-    app.run(host="0.0.0.0", port=8765,
-            ssl_context=(str(_certificate), str(_private_key)))
+    # This legacy HTTPS GPS mode is an alternative owner of 8765. Do not run
+    # it alongside run_indoor_nav.py, which owns that port in indoor mode.
+    server = make_server(
+        GPS_RECEIVER_HOST, GPS_RECEIVER_PORT, app,
+        ssl_context=(str(_certificate), str(_private_key)),
+    )
+    try:
+        print(
+            f"[GPS] HTTPS phone GPS server owns port {GPS_RECEIVER_PORT}; "
+            "press Ctrl+C to stop."
+        )
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[GPS] Stopping phone GPS server.")
+    finally:
+        server.server_close()

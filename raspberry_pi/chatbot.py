@@ -11,6 +11,7 @@ import threading
 import time
 import queue
 import os
+from typing import Optional
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 
@@ -58,7 +59,7 @@ _SYSTEM_PROMPT = (
 
 _GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
 
-def _gemini_response(user_text: str, scene: str) -> str | None:
+def _gemini_response(user_text: str, scene: str) -> Optional[str]:
     global _last_gemini_call
     if not _requests_ok or GEMINI_API_KEY in ("YOUR_GEMINI_API_KEY", ""):
         return None
@@ -167,7 +168,7 @@ def _handle_query(user_text: str):
 
 _text_input_queue = None
 
-def _listen_once() -> str | None:
+def _listen_once() -> Optional[str]:
     if INPUT_MODE == "mic" and MIC_AVAILABLE:
         with sr.Microphone() as source:
             _sr.adjust_for_ambient_noise(source, duration=0.5)

@@ -12,10 +12,12 @@ Example output:
    "You have arrived at Lift."]
 """
 
+from typing import Optional
+
 from campus_nav.campus_graph import GRAPH, NODES
 
 
-def _edge_between(src: str, dst: str) -> dict | None:
+def _edge_between(src: str, dst: str) -> Optional[dict]:
     for edge in GRAPH.get(src, []):
         if edge["to"] == dst:
             return edge

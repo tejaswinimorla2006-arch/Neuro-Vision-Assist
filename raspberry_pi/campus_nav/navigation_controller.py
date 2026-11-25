@@ -17,6 +17,7 @@ import threading
 import time
 import math
 from enum import Enum, auto
+from typing import Optional
 
 from campus_nav.campus_graph          import resolve, NODES, all_location_names
 from campus_nav.dijkstra              import shortest_path
@@ -533,7 +534,7 @@ class NavigationController:
         
         self._say(f"Waypoint reached. {text}")
 
-    def _confirm_arrival(self, destination_name: str | None = None, arrived: bool = False):
+    def _confirm_arrival(self, destination_name: Optional[str] = None, arrived: bool = False):
         """Finalize the navigation session once the current GPS fix confirms arrival."""
         with self._lock:
             if self._session_completed:

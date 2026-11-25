@@ -268,6 +268,16 @@ fun RoutePlannerScreen(
                                     )
                                 }
                             }
+                            if (routeState.isNavigating && currentStep != null && currentStep.distanceMeters > 0f) {
+                                Text(
+                                    text = "TO NEXT WAYPOINT: %.2f m".format(
+                                        (currentStep.distanceMeters - routeState.distanceWalkedOnCurrentStep).coerceAtLeast(0f),
+                                    ),
+                                    color = accent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -346,7 +356,16 @@ fun RoutePlannerScreen(
                         ) {
                             Text("TURN-BY-TURN INSTRUCTIONS", color = quiet, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
 
-                            route.steps.forEachIndexed { index, step ->
+                            val routeFinished = !routeState.isNavigating &&
+                                currentIndex > 0 &&
+                                currentIndex >= route.steps.lastIndex
+                            val stepsToShow = if (routeState.isNavigating) {
+                                route.steps.drop(currentIndex)
+                            } else {
+                                route.steps
+                            }
+                            stepsToShow.forEachIndexed { visibleIndex, step ->
+                                val index = if (routeState.isNavigating) currentIndex + visibleIndex else visibleIndex
                                 val isCurrent = index == currentIndex && routeState.isNavigating
                                 Row(
                                     modifier = Modifier
@@ -356,7 +375,11 @@ fun RoutePlannerScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = "${index + 1}.",
+                                        text = when {
+                                            routeFinished && index < currentIndex -> "DONE"
+                                            isCurrent -> "NOW"
+                                            else -> "${index + 1}."
+                                        },
                                         color = if (isCurrent) accent else quiet,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold,

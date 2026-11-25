@@ -18,6 +18,7 @@ import json
 import os
 from datetime import datetime, timezone
 from dataclasses import dataclass, replace
+from typing import Optional
 
 from config import (
     GPS_FIX_STALE_S, GPS_PHONE_MAX_ACCURACY_M,
@@ -37,17 +38,17 @@ def _haversine_meters(lat1, lon1, lat2, lon2) -> float:
 
 @dataclass(frozen=True)
 class GPSFix:
-    latitude: float | None
-    longitude: float | None
-    speed_kmh: float | None
-    timestamp_utc: datetime | None
+    latitude: Optional[float]
+    longitude: Optional[float]
+    speed_kmh: Optional[float]
+    timestamp_utc: Optional[datetime]
     valid: bool
     received_at_monotonic: float = 0.0
-    fix_quality: int | None = None
-    satellites: int | None = None
-    hdop: float | None = None
-    accuracy_m: float | None = None
-    bearing_deg: float | None = None
+    fix_quality: Optional[int] = None
+    satellites: Optional[int] = None
+    hdop: Optional[float] = None
+    accuracy_m: Optional[float] = None
+    bearing_deg: Optional[float] = None
 
 
 class GPSManager:

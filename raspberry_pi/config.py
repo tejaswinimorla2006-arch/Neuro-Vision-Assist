@@ -11,8 +11,10 @@ Edit this file to tune the system without touching module code.
 DEBUG_LEVEL = "BASIC"   # "NONE" | "BASIC" | "VERBOSE"
 
 # ─── NETWORK ──────────────────────────────────────────────────────────────────
-LAPTOP_IP   = "127.0.0.1"   # Change to your laptop's IP
-LAPTOP_PORT = 5005
+LAPTOP_IP    = "127.0.0.1"   # Change to your laptop's IP
+LAPTOP_PORT  = 5005           # Legacy TTS receiver port
+BRIDGE_PORT  = 5006           # Audio bridge port (STT + TTS via laptop)
+PI_HTTP_PORT = 8765           # Pi HTTP receiver for Android navigation/GPS
 
 # ─── CAMERA ───────────────────────────────────────────────────────────────────
 FRAME_WIDTH  = 640   # Higher resolution = better detection
@@ -28,27 +30,15 @@ CLASS_NAMES_FILE = os.path.join(_MODEL_DIR, "coco.names")
 
 # ─── DETECTION ────────────────────────────────────────────────────────────────
 CONFIDENCE_THRESHOLD = 0.30   # Lower = detects more objects
+# Indoor navigation: only detect people and large physical obstacles.
+# Animals, food, small objects removed — they cause false alerts indoors.
 TARGET_CLASSES = {
-    # People
     "person",
-    # Vehicles
-    "bicycle", "car", "motorcycle", "bus", "truck",
-    # Outdoor
-    "traffic light", "stop sign", "bench",
-    # Animals
-    "bird", "cat", "dog", "horse", "cow",
-    # Indoor obstacles
+    # Large indoor obstacles
     "chair", "couch", "dining table", "desk", "bed",
-    "door", "window", "toilet", "sink", "refrigerator",
-    "tv", "laptop", "keyboard", "microwave", "oven",
-    "potted plant", "mirror",
-    # Small objects
-    "bottle", "cup", "bowl", "vase", "book",
-    "cell phone", "remote", "scissors", "clock",
-    "backpack", "handbag", "suitcase", "umbrella",
-    # Food
-    "banana", "apple", "orange", "sandwich",
-    "pizza", "cake", "carrot", "broccoli",
+    "door",
+    # Vehicles (in case of ramps / ground floor)
+    "bicycle", "motorcycle",
 }
 
 # ─── NAVIGATION ───────────────────────────────────────────────────────────────
@@ -65,7 +55,7 @@ TILT_ALERT_ANGLE  = 45.0   # Degrees of pitch/roll before tilt warning
 GPS_PORT = None
 GPS_BAUD = 9600
 GPS_RECEIVER_HOST = "0.0.0.0"
-GPS_RECEIVER_PORT = 8765
+GPS_RECEIVER_PORT = PI_HTTP_PORT
 GPS_PHONE_FIX_FILE = "/tmp/neuro_vision_phone_gps.json"
 GPS_FIX_STALE_S       = 10.0
 GPS_PHONE_TIMESTAMP_TOLERANCE_S = 30.0

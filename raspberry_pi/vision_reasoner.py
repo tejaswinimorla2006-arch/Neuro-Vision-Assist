@@ -12,6 +12,8 @@ Future: replace answer() with an LLM call — zero other changes needed.
 """
 
 import re
+from typing import Optional
+
 from distance_estimator import distance_to_words
 
 
@@ -73,7 +75,7 @@ def _match_intent(text: str) -> str:
     return "unknown"
 
 
-def _extract_object_name(text: str) -> str | None:
+def _extract_object_name(text: str) -> Optional[str]:
     """Extract object name from 'where is the chair' type queries."""
     m = re.search(r"(?:where is|find|locate|is there)(?: the| a| an)? (\w+)", text.lower())
     return m.group(1) if m else None

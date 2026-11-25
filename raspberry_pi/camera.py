@@ -1,116 +1,174 @@
 """
 camera.py - Neuro Vision Assist
-Low-latency camera capture using Picamera2 directly (no TCP/rpicam-vid pipe).
-
-Architecture:
-  - Picamera2 captures directly into numpy arrays — zero copy, zero TCP buffer
-  - A background thread continuously grabs the latest frame
-  - read_frame() always returns the NEWEST frame, never a buffered old one
-  - If YOLO is slow, frames are dropped (latest wins) — no queue buildup
+MJPEG camera capture using libcamera-vid and OpenCV.
+Preserves the existing camera API.
 """
 
+import cv2
+import subprocess
 import threading
 import time
-import numpy as np
 
-_picam        = None
-_latest_frame = None   # always holds the single most recent frame
-_frame_lock   = threading.Lock()
-_frame_event  = threading.Event()   # signals a new frame is available
-_running      = False
+_process = None
+_latest_frame = None
+_frame_lock = threading.Lock()
+_frame_event = threading.Event()
+_running = False
 _capture_thread = None
 
 
 def open_camera():
-    global _picam, _running, _capture_thread
+    global _process, _running, _capture_thread, _latest_frame
+
+    if _running:
+        return True
 
     try:
-        from picamera2 import Picamera2
-    except ImportError:
-        print("[CAMERA] picamera2 not found. Install: sudo apt install python3-picamera2")
-        return False
+        command = [
+            "libcamera-vid",
+            "-t", "0",
+            "--codec", "mjpeg",
+            "--width", "640",
+            "--height", "480",
+            "--framerate", "15",
+            "-o", "-"
+        ]
 
-    try:
-        _picam = Picamera2()
-
-        # Low-latency config: small buffer, BGR format (OpenCV native), no extra processing
-        config = _picam.create_video_configuration(
-            main={"size": (640, 480), "format": "BGR888"},
-            buffer_count=2,          # minimum buffers = minimum latency
-            controls={
-                "FrameRate": 30,
-                "NoiseReductionMode": 0,   # disable noise reduction (saves CPU)
-                "Sharpness": 1.0,
-            }
+        _process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0
         )
-        _picam.configure(config)
-        _picam.start()
-        time.sleep(0.5)   # let sensor settle (much shorter than TCP 3s wait)
 
         _running = True
-        _capture_thread = threading.Thread(target=_capture_loop, daemon=True)
+        _latest_frame = None
+
+        _capture_thread = threading.Thread(
+            target=_capture_loop,
+            daemon=True
+        )
         _capture_thread.start()
 
-        print("[CAMERA] Picamera2 started. Low-latency mode active.")
-        return True
+        # Wait briefly for the first frame.
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if _frame_event.wait(timeout=0.1):
+                print("[CAMERA] MJPEG camera started.")
+                return True
+
+            if _process.poll() is not None:
+                break
+
+        print("[CAMERA ERROR] No camera frame received.")
+        close_camera()
+        return False
 
     except Exception as e:
         print(f"[CAMERA ERROR] {e}")
+        close_camera()
         return False
 
 
+def _read_exact_frame():
+    """Read one complete JPEG image from the MJPEG stream."""
+    global _process
+
+    buffer = bytearray()
+
+    while _running and _process and _process.poll() is None:
+        chunk = _process.stdout.read(4096)
+
+        if not chunk:
+            return None
+
+        buffer.extend(chunk)
+
+        start = buffer.find(b"\xff\xd8")
+        if start == -1:
+            buffer = buffer[-1:]
+            continue
+
+        end = buffer.find(b"\xff\xd9", start + 2)
+
+        if end != -1:
+            jpeg = bytes(buffer[start:end + 2])
+            return jpeg
+
+        # Prevent unlimited buffer growth if the stream is corrupted.
+        if len(buffer) > 2_000_000:
+            buffer = buffer[-4096:]
+
+    return None
+
+
 def _capture_loop():
-    """
-    Runs in background thread.
-    Grabs frames as fast as the sensor produces them.
-    Always overwrites _latest_frame — no queue, no buildup.
-    """
     global _latest_frame
+
     while _running:
         try:
-            frame = _picam.capture_array("main")   # direct numpy array, BGR
-            with _frame_lock:
-                _latest_frame = frame
-            _frame_event.set()   # signal that a new frame is ready
+            jpeg = _read_exact_frame()
+
+            if jpeg is None:
+                time.sleep(0.01)
+                continue
+
+            import numpy as np
+            frame = cv2.imdecode(
+                np.frombuffer(jpeg, dtype=np.uint8),
+                cv2.IMREAD_COLOR
+            )
+
+            if frame is not None:
+                with _frame_lock:
+                    _latest_frame = frame
+
+                _frame_event.set()
+
         except Exception as e:
             print(f"[CAMERA CAPTURE ERROR] {e}")
-            time.sleep(0.01)
+            time.sleep(0.05)
 
 
 def read_frame():
-    """
-    Returns (True, frame) with the LATEST captured frame.
-    Waits up to 100ms for a new frame if none available yet.
-    Never returns a stale buffered frame.
-    """
     _frame_event.wait(timeout=0.1)
-    _frame_event.clear()
+
     with _frame_lock:
         if _latest_frame is None:
             return False, None
-        return True, _latest_frame.copy()
+
+        frame = _latest_frame.copy()
+        _frame_event.clear()
+        return True, frame
 
 
 def read_frame_nowait():
-    """
-    Non-blocking version. Returns whatever is available right now.
-    Returns (False, None) if no frame captured yet.
-    """
     with _frame_lock:
         if _latest_frame is None:
             return False, None
+
         return True, _latest_frame.copy()
 
 
 def close_camera():
-    global _picam, _running, _latest_frame
+    global _process, _running, _latest_frame
+
     _running = False
-    if _picam:
+    _frame_event.set()
+
+    if _process:
         try:
-            _picam.stop()
-            _picam.close()
+            _process.terminate()
+            _process.wait(timeout=3)
         except Exception:
-            pass
-        _picam = None
-    _latest_frame = None
+            try:
+                _process.kill()
+            except Exception:
+                pass
+
+        _process = None
+
+    with _frame_lock:
+        _latest_frame = None
+
     print("[CAMERA] Closed.")

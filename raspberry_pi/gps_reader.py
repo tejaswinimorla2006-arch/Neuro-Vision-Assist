@@ -1,235 +1,373 @@
+
 """
 gps_reader.py - Neuro Vision Assist
+
 Reads live GPS data from Neo-6M via UART.
 Parses RMC (position/speed) and GGA (fix quality/satellites) NMEA sentences.
 Supports both GPS ($GP prefix) and multi-GNSS ($GN prefix) talker IDs.
 
-Wiring (standard UART):
+Wiring:
   VCC -> Pin 4  (5V)
   GND -> Pin 14 (GND)
   TX  -> Pin 10 (GPIO15 / UART RX)
   RX  -> Pin 8  (GPIO14 / UART TX)
 
 Serial Device Detection:
-  Tries: /dev/serial0 (mapped UART) → /dev/ttyAMA0 (hardware) → /dev/ttyS0 (mini UART)
+  /dev/serial0 -> /dev/ttyAMA0 -> /dev/ttyS0
 
 Usage:
     python3 gps_reader.py
 """
 
+import os
+import time
 import serial
 import pynmea2
-import time
-import os
-from dataclasses import dataclass, replace
+
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Optional, Tuple
+
 from config import GPS_PORT, GPS_BAUD
 
 
 @dataclass(frozen=True)
 class GPSFix:
-    latitude: float | None
-    longitude: float | None
-    speed_kmh: float | None
-    timestamp_utc: datetime | None
+    latitude: Optional[float]
+    longitude: Optional[float]
+    speed_kmh: Optional[float]
+    timestamp_utc: Optional[datetime]
     valid: bool
     received_at_monotonic: float = 0.0
-    fix_quality: int | None = None
-    satellites: int | None = None
-    hdop: float | None = None
-    accuracy_m: float | None = None
-    bearing_deg: float | None = None
+    fix_quality: Optional[int] = None
+    satellites: Optional[int] = None
+    hdop: Optional[float] = None
+    accuracy_m: Optional[float] = None
+    bearing_deg: Optional[float] = None
 
 
-def _detect_gps_port(preferred_port: str) -> str | None:
-    """
-    Detect the correct GPS serial port.
-    Tries: preferred → /dev/serial0 → /dev/ttyAMA0 → /dev/ttyS0
-    Returns the first accessible port, or None if none found.
-    """
+# --------------------------------------------------
+# GPS SERIAL PORT DETECTION
+# --------------------------------------------------
+
+def _detect_gps_port(preferred_port: str) -> Optional[str]:
+
     candidates = [
         preferred_port,
-        "/dev/serial0",      # mapped UART (most common on Pi 4)
-        "/dev/ttyAMA0",      # hardware UART (if Bluetooth disabled)
-        "/dev/ttyS0",        # mini UART
+        "/dev/serial0",
+        "/dev/ttyAMA0",
+        "/dev/ttyS0",
     ]
-    
+
+    checked = set()
+
     for port in candidates:
-        if port is None:
+
+        if not port or port in checked:
             continue
-        if os.path.exists(port):
-            try:
-                # Try to open briefly to check permissions
-                test_ser = serial.Serial(port, baudrate=GPS_BAUD, timeout=0.1)
-                test_ser.close()
-                return port
-            except (serial.SerialException, OSError):
-                continue
-    
+
+        checked.add(port)
+
+        if not os.path.exists(port):
+            continue
+
+        try:
+            test_ser = serial.Serial(
+                port,
+                baudrate=GPS_BAUD,
+                timeout=0.1
+            )
+
+            test_ser.close()
+            return port
+
+        except (serial.SerialException, OSError):
+            continue
+
     return None
 
 
-def init_gps(gps_port: str | None = None) -> tuple[serial.Serial | None, str | None]:
-    """
-    Initialize GPS serial connection.
-    
-    Returns:
-        (serial_object, actual_port) or (None, None) if initialization fails
-    """
+# --------------------------------------------------
+# INITIALIZE GPS
+# --------------------------------------------------
+
+def init_gps(
+    gps_port: Optional[str] = None
+) -> Tuple[Optional[serial.Serial], Optional[str]]:
+
     if gps_port is None:
         gps_port = GPS_PORT
-    
+
     detected_port = _detect_gps_port(gps_port)
-    if not detected_port:
-        print(f"[ERROR] No GPS serial port found.")
-        print(f"  Tried: {gps_port}, /dev/serial0, /dev/ttyAMA0, /dev/ttyS0")
-        print("  Verify: GPS wired to UART TX/RX and powered on (LED should blink)")
-        print("  Check: sudo raspi-config → Interfaces → Serial Port (enable hardware UART)")
-        print("  Check: sudo usermod -aG dialout $USER  (then reboot)")
+
+    if detected_port is None:
+
+        print("[ERROR] No accessible GPS serial port found.")
+
+        print("Checked:")
+        print(" ", gps_port)
+        print("  /dev/serial0")
+        print("  /dev/ttyAMA0")
+        print("  /dev/ttyS0")
+
+        print("\nCheck the following:")
+        print("1. GPS module power supply.")
+        print("2. GPS TX connected to Raspberry Pi RX.")
+        print("3. UART enabled using raspi-config.")
+        print("4. Serial login shell disabled.")
+        print("5. User has dialout permissions.")
+
         return None, None
-    
+
     try:
-        ser = serial.Serial(detected_port, baudrate=GPS_BAUD, timeout=1)
-        print(f"[OK] GPS serial opened on {detected_port} at {GPS_BAUD} baud")
+
+        ser = serial.Serial(
+            detected_port,
+            baudrate=GPS_BAUD,
+            timeout=1
+        )
+
+        print(
+            "[OK] GPS serial opened on "
+            f"{detected_port} at {GPS_BAUD} baud"
+        )
+
         return ser, detected_port
-    except serial.SerialException as e:
-        print(f"[ERROR] Cannot open GPS port {detected_port}: {e}")
+
+    except (serial.SerialException, OSError) as e:
+
+        print(f"[ERROR] Cannot open GPS port: {e}")
+
         return None, None
 
 
-def _parse_nmea_sentence(line: str) -> dict | None:
-    """
-    Parse a single NMEA sentence.
-    Supports $GPRMC, $GNRMC (RMC) and $GPGGA, $GNGGA (GGA) talker IDs.
-    
-    Returns:
-        dict with keys like 'sentence_type', 'status', 'latitude', etc.
-        or None if parsing failed
-    """
+# --------------------------------------------------
+# NMEA SENTENCE PARSER
+# --------------------------------------------------
+
+def _parse_nmea_sentence(line: str) -> Optional[dict]:
+
     line = line.strip()
+
     if not line:
         return None
-    
+
     try:
+
         msg = pynmea2.parse(line)
+
         return {
-            "sentence_type": msg.sentence_type,  # RMC, GGA, etc.
-            "talker_id": msg.talker if hasattr(msg, 'talker') else None,
+            "sentence_type": msg.sentence_type,
+            "talker_id": getattr(msg, "talker", None),
             "raw": msg,
             "line": line,
         }
-    except (pynmea2.ParseError, AttributeError, ValueError, UnicodeDecodeError):
+
+    except (
+        pynmea2.ParseError,
+        AttributeError,
+        ValueError,
+        TypeError
+    ):
+
         return None
 
 
+# --------------------------------------------------
+# READ GPS FIX
+# --------------------------------------------------
+
 def get_gps_fix(ser) -> GPSFix:
-    """
-    Read up to 50 NMEA sentences and extract the latest valid GPS fix.
-    
-    Looks for:
-      - RMC sentences (GPRMC, GNRMC) for position/speed/time
-      - GGA sentences (GPGGA, GNGGA) for fix quality/satellites/HDOP
-    
-    Returns a GPSFix with all available data, or a fix with valid=False if no position found.
-    """
-    latitude = longitude = speed_kmh = None
+
+    latitude = None
+    longitude = None
+    speed_kmh = None
     timestamp_utc = None
-    valid = False
-    fix_quality = satellites = hdop = None
-    rmc_status = None
-    
-    fix_start_time = time.monotonic()
-    
-    for attempt in range(50):
+    bearing_deg = None
+
+    fix_quality = None
+    satellites = None
+    hdop = None
+
+    rmc_valid = False
+    gga_valid = False
+
+    # Read a limited number of sentences per call.
+    for _ in range(50):
+
         try:
-            line = ser.readline().decode("ascii", errors="replace").strip()
-            
-            if not line:
+
+            raw_line = ser.readline()
+
+            if not raw_line:
                 continue
-            
-            # Parse NMEA sentence
+
+            line = raw_line.decode(
+                "ascii",
+                errors="replace"
+            ).strip()
+
             parsed = _parse_nmea_sentence(line)
-            if not parsed:
+
+            if parsed is None:
                 continue
-            
+
             msg = parsed["raw"]
             sentence_type = parsed["sentence_type"]
-            
-            # ── RMC sentence (position, speed, timestamp) ──
-            # Both $GPRMC and $GNRMC supported
+
+            # --------------------------------------
+            # RMC: POSITION, SPEED, DATE AND TIME
+            # --------------------------------------
+
             if sentence_type == "RMC":
+
+                status = getattr(msg, "status", None)
+
+                if status != "A":
+
+                    rmc_valid = False
+                    continue
+
                 try:
-                    rmc_status = msg.status if hasattr(msg, 'status') else None
-                    
-                    # Only accept if status is "A" (active fix)
-                    if rmc_status == "A":
-                        if hasattr(msg, 'latitude') and hasattr(msg, 'longitude'):
-                            latitude = round(float(msg.latitude), 6)
-                            longitude = round(float(msg.longitude), 6)
-                        
-                        if hasattr(msg, 'spd_over_grnd'):
-                            speed_kmh = round(float(msg.spd_over_grnd) * 1.852, 2)
-                        
-                        if hasattr(msg, 'datestamp') and hasattr(msg, 'timestamp'):
-                            if msg.datestamp and msg.timestamp:
-                                timestamp_utc = datetime.combine(
-                                    msg.datestamp, msg.timestamp, tzinfo=timezone.utc
-                                )
-                        
-                        valid = True
-                    else:
-                        # RMC with status != "A" means no fix
-                        valid = False
-                except (AttributeError, ValueError, TypeError):
-                    pass
-            
-            # ── GGA sentence (fix quality, satellites, HDOP) ──
-            # Both $GPGGA and $GNGGA supported
+
+                    lat = getattr(msg, "latitude", None)
+                    lon = getattr(msg, "longitude", None)
+
+                    if lat is None or lon is None:
+                        rmc_valid = False
+                        continue
+
+                    latitude = round(float(lat), 6)
+                    longitude = round(float(lon), 6)
+
+                    rmc_valid = True
+
+                    # Speed in knots -> km/h
+                    speed = getattr(
+                        msg,
+                        "spd_over_grnd",
+                        None
+                    )
+
+                    if speed not in (None, ""):
+                        speed_kmh = round(
+                            float(speed) * 1.852,
+                            2
+                        )
+
+                    # Bearing
+                    bearing = getattr(
+                        msg,
+                        "true_course",
+                        None
+                    )
+
+                    if bearing not in (None, ""):
+                        bearing_deg = float(bearing)
+
+                    # UTC timestamp
+                    date = getattr(msg, "datestamp", None)
+                    gps_time = getattr(msg, "timestamp", None)
+
+                    if date and gps_time:
+
+                        timestamp_utc = datetime.combine(
+                            date,
+                            gps_time,
+                            tzinfo=timezone.utc
+                        )
+
+                except (ValueError, TypeError, AttributeError):
+
+                    rmc_valid = False
+
+            # --------------------------------------
+            # GGA: FIX QUALITY AND SATELLITES
+            # --------------------------------------
+
             elif sentence_type == "GGA":
+
                 try:
-                    if hasattr(msg, 'gps_qual'):
-                        fix_quality = int(msg.gps_qual) if msg.gps_qual else None
-                    
-                    if hasattr(msg, 'num_sats'):
-                        satellites = int(msg.num_sats) if msg.num_sats else None
-                    
-                    if hasattr(msg, 'horizontal_dil'):
-                        hdop = float(msg.horizontal_dil) if msg.horizontal_dil else None
-                    
-                    # GGA fix_quality 0 means no fix
-                    if fix_quality == 0:
-                        valid = False
-                except (AttributeError, ValueError, TypeError):
-                    pass
-        
-        except Exception as e:
-            # Suppress individual parse errors; continue reading
-            pass
-    
-    # ── Build final GPSFix ──
+
+                    quality = getattr(
+                        msg,
+                        "gps_qual",
+                        None
+                    )
+
+                    if quality not in (None, ""):
+                        fix_quality = int(quality)
+
+                    sats = getattr(
+                        msg,
+                        "num_sats",
+                        None
+                    )
+
+                    if sats not in (None, ""):
+                        satellites = int(sats)
+
+                    dilution = getattr(
+                        msg,
+                        "horizontal_dil",
+                        None
+                    )
+
+                    if dilution not in (None, ""):
+                        hdop = float(dilution)
+
+                    gga_valid = (
+                        fix_quality is not None
+                        and fix_quality > 0
+                    )
+
+                except (ValueError, TypeError, AttributeError):
+
+                    gga_valid = False
+
+        except (serial.SerialException, OSError) as e:
+
+            print(f"[GPS SERIAL ERROR] {e}")
+            break
+
+    # --------------------------------------
+    # FINAL GPS VALIDITY
+    # --------------------------------------
+
+    # RMC must contain a valid position.
+    # If GGA data is available, its fix quality
+    # must also indicate a valid fix.
+
     final_valid = (
-        valid and 
-        latitude is not None and 
-        longitude is not None and 
-        (fix_quality is None or fix_quality > 0)
+        rmc_valid
+        and latitude is not None
+        and longitude is not None
+        and (fix_quality is None or fix_quality > 0)
     )
-    
+
     return GPSFix(
         latitude=latitude,
         longitude=longitude,
         speed_kmh=speed_kmh,
         timestamp_utc=timestamp_utc,
         valid=final_valid,
-        received_at_monotonic=time.monotonic(),  # ← CRITICAL: Set timestamp NOW
+        received_at_monotonic=time.monotonic(),
         fix_quality=fix_quality,
         satellites=satellites,
         hdop=hdop,
+        accuracy_m=None,
+        bearing_deg=bearing_deg,
     )
 
 
+# --------------------------------------------------
+# BACKWARD COMPATIBILITY
+# --------------------------------------------------
+
 def get_gps_data(ser) -> dict:
-    """Backward-compatible dictionary wrapper around :func:`get_gps_fix`."""
+
     fix = get_gps_fix(ser)
+
     return {
         "lat": fix.latitude,
         "lon": fix.longitude,
@@ -242,38 +380,69 @@ def get_gps_data(ser) -> dict:
     }
 
 
+# --------------------------------------------------
+# STANDALONE GPS TEST
+# --------------------------------------------------
+
 if __name__ == "__main__":
+
     ser, port = init_gps()
-    if not ser:
+
+    if ser is None:
         exit(1)
-    
-    print(f"[INFO] Waiting for GPS fix on {port} at {GPS_BAUD} baud...")
-    print("[INFO] (may take 30-90s outdoors, Ctrl+C to stop)\n")
-    
-    while True:
-        try:
+
+    print(
+        f"\n[INFO] Waiting for GPS fix on {port} "
+        f"at {GPS_BAUD} baud..."
+    )
+
+    print("[INFO] GPS may take 30-90 seconds outdoors.")
+    print("[INFO] Press Ctrl+C to stop.\n")
+
+    try:
+
+        while True:
+
             fix = get_gps_fix(ser)
-            
-            if fix.valid and fix.latitude and fix.longitude:
-                print(f"[GPS FIX]")
-                print(f"  Latitude:  {fix.latitude}")
-                print(f"  Longitude: {fix.longitude}")
-                print(f"  Satellites: {fix.satellites}")
-                print(f"  HDOP: {fix.hdop}")
+
+            if fix.valid:
+
+                print("[GPS FIX]")
+
+                print(f"  Latitude:    {fix.latitude}")
+                print(f"  Longitude:   {fix.longitude}")
+                print(f"  Satellites:  {fix.satellites}")
+                print(f"  HDOP:        {fix.hdop}")
                 print(f"  Fix Quality: {fix.fix_quality}")
-                print(f"  Speed: {fix.speed_kmh} km/h")
-                print()
+                print(f"  Speed:       {fix.speed_kmh} km/h")
+                print(f"  Bearing:     {fix.bearing_deg}")
+                print(f"  UTC Time:    {fix.timestamp_utc}")
+
             else:
-                # Distinguish "no data" from "data but no fix"
-                print(f"[GPS] Waiting for fix...")
-                if fix.satellites is not None and fix.satellites < 4:
-                    print(f"  Signal detected: {fix.satellites} satellites (need 4+)")
-                print()
-        
-        except KeyboardInterrupt:
-            print("\n[OK] GPS test stopped.")
-            break
-        except Exception as e:
-            print(f"[GPS ERROR] {e}")
-        
-        time.sleep(2)
+
+                print("[GPS] Waiting for valid fix...")
+
+                if fix.satellites is not None:
+
+                    print(
+                        f"  Satellites detected: {fix.satellites}"
+                    )
+
+                if fix.fix_quality == 0:
+
+                    print("  No GPS fix available.")
+
+            print()
+
+            time.sleep(2)
+
+    except KeyboardInterrupt:
+
+        print("\n[OK] GPS test stopped.")
+
+    finally:
+
+        if ser and ser.is_open:
+            ser.close()
+
+        print("[OK] GPS serial connection closed.")

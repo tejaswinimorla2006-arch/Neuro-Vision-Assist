@@ -11,6 +11,7 @@ through to Gemini.
 import threading
 import time
 import re
+from typing import Optional
 
 from indoor_nav              import floor_map as _default_map
 from indoor_nav.path_planner import plan, resolve
@@ -216,7 +217,7 @@ class IndoorNavController:
 
     # ── Internal ───────────────────────────────────────────────────────────────
 
-    def _extract_destination(self, text: str) -> str | None:
+    def _extract_destination(self, text: str) -> Optional[str]:
         t = text.strip().lower()
         t = re.sub(r"\bti\b",    "to",   t)
         t = re.sub(r"\btakje\b", "take", t)

@@ -31,211 +31,321 @@ data class RouteResult(
     val steps: List<RouteStep>,
 )
 
-object IndoorMapRepository {
-    val nodes: List<MapNode> = listOf(
-        // 21 User Locations from ISE_FloorMap.jpeg
-        MapNode("LH-201", "LH-201"),
-        MapNode("LH-202", "LH-202"),
-        MapNode("LH-203", "LH-203"),
-        MapNode("LH-204", "LH-204"),
-        MapNode("LH-205", "LH-205"),
-        MapNode("LH-206", "LH-206"),
-        MapNode("LH-207", "LH-207"),
-        MapNode("L-208", "L-208"),
-        MapNode("L-209", "L-209"),
-        MapNode("L-210", "L-210"),
-        MapNode("L-211", "L-211"),
-        MapNode("L-212", "L-212"),
-        MapNode("L-213", "L-213"),
-        MapNode("Student Lounge", "Student Lounge"),
-        MapNode("Library", "Library"),
-        MapNode("Staff Room", "Staff Room"),
-        MapNode("Staff WC", "Staff WC"),
-        MapNode("Washroom", "Washroom"),
-        MapNode("Stairs", "Stairs"),
-        MapNode("Lift", "Lift"),
-        MapNode("Balcony", "Balcony"),
+// ── ISE 2nd Floor — distances from map image (ft × 0.3048 = m) ───────────────
+//
+// Map layout (North = top):
+//
+//  NORTH CORRIDOR (east–west):
+//    [LH-207][LH-206][Washroom]─[jn_top_w]─15m─[jn_top_mid]─18.5m─[jn_top_stair]
+//                                                LH-205/StaffRoom    Lift(7.5m)/Stairs(7m)
+//
+//  WEST VERTICAL CORRIDOR (north–south from jn_top_w):
+//    [jn_top_w]─2m─[jn_l208]─8.84m─[jn_l209]─8.84m─[jn_l210]─4.4m─[jn_lift_w]
+//               L-208(W)/L-213(E)  L-209(W)/L-212(E)  L-210(W)/L-211(E)
+//
+//  SOUTH CORRIDOR (east–west, LH row):
+//    [jn_l208]─9m─[jn_lh204]─7.92m─[jn_lh203]─7.92m─[jn_lh202]─10.06m─[jn_lh201]─7.92m─[jn_lounge]
+//              LH-204(5.49m)  LH-203(5.03m)    LH-202(3.96m)     LH-201(5.03m)   Library/Lounge
+//    jn_lounge ─10.67m north─ jn_top_stair
+//
+//  CROSS-CORRIDORS (north–south):
+//    jn_lh203 ↔ jn_top_mid   10.06 m
+//    jn_lh202 ↔ jn_top_mid    7.92 m
+//    jn_lh201 ↔ jn_top_stair 10.06 m
 
-        // Internal Corridor Junction Nodes
-        MapNode("J_Lounge", "Lounge Junction", isRoom = false),
-        MapNode("J_1", "Corridor Junction 1", isRoom = false),
-        MapNode("J_2", "Corridor Junction 2", isRoom = false),
-        MapNode("J_3", "Corridor Junction 3", isRoom = false),
-        MapNode("J_4", "Corridor Junction 4", isRoom = false),
-        MapNode("J_5", "Corridor Junction 5", isRoom = false),
-        MapNode("J_6", "Corridor Junction 6", isRoom = false),
-        MapNode("J_7", "Corridor Junction 7", isRoom = false),
+private const val FT = 0.3048f
+
+object IndoorMapRepository {
+
+    val nodes: List<MapNode> = listOf(
+        // Rooms / labs (user-selectable)
+        MapNode("LH-201",         "LH-201"),
+        MapNode("LH-202",         "LH-202"),
+        MapNode("LH-203",         "LH-203"),
+        MapNode("LH-204",         "LH-204"),
+        MapNode("LH-205",         "LH-205"),
+        MapNode("LH-206",         "LH-206"),
+        MapNode("LH-207",         "LH-207"),
+        MapNode("L-208",          "L-208"),
+        MapNode("L-209",          "L-209"),
+        MapNode("L-210",          "L-210"),
+        MapNode("L-211",          "L-211"),
+        MapNode("L-212",          "L-212"),
+        MapNode("L-213",          "L-213"),
+        MapNode("Staff Room",     "Staff Room"),
+        MapNode("Staff WC",       "Staff WC"),
+        MapNode("Washroom",       "Washroom"),
+        MapNode("Library",        "Library"),
+        MapNode("Student Lounge", "Student Lounge"),
+        MapNode("Lift",           "Lift"),
+        MapNode("Stairs (West)",  "Stairs (West)"),
+        MapNode("Stairs (East)",  "Stairs (East)"),
+        MapNode("Balcony",        "Balcony"),
+        // Corridor junctions (internal, not selectable)
+        MapNode("jn_top_w",     "North-West Junction",        isRoom = false),
+        MapNode("jn_top_mid",   "North Corridor Mid Junction", isRoom = false),
+        MapNode("jn_top_stair", "North-East Junction",        isRoom = false),
+        MapNode("jn_lh204",     "Junction at LH-204",         isRoom = false),
+        MapNode("jn_lh203",     "Junction at LH-203",         isRoom = false),
+        MapNode("jn_lh202",     "Junction at LH-202",         isRoom = false),
+        MapNode("jn_lh201",     "Junction at LH-201",         isRoom = false),
+        MapNode("jn_lounge",    "Junction at Lounge",         isRoom = false),
+        MapNode("jn_l208",      "Junction at L-208/L-213",    isRoom = false),
+        MapNode("jn_l209",      "Junction at L-209/L-212",    isRoom = false),
+        MapNode("jn_l210",      "Junction at L-210/L-211",    isRoom = false),
+        MapNode("jn_lift_w",    "West Stair/Lift Junction",   isRoom = false),
     )
 
     private val nodesById = nodes.associateBy { it.id }
 
     val userLocations: List<MapNode> = nodes.filter { it.isRoom }.sortedBy { it.name }
 
-    val edges: List<MapEdge> = buildList {
-        fun addBi(from: String, to: String, distance: Float, heading: Float, desc: String = "") {
-            add(MapEdge(from, to, distance, heading, desc))
-            val reverseHeading = (heading + 180f) % 360f
-            add(MapEdge(to, from, distance, reverseHeading, desc))
+    fun resolveLocation(input: String?): String? {
+        if (input.isNullOrBlank()) return null
+        val trimmed = input.trim()
+
+        // 1. Exact ID match
+        if (nodesById.containsKey(trimmed)) return trimmed
+
+        // 2. Case-insensitive exact match
+        val lower = trimmed.lowercase()
+        nodes.firstOrNull { it.id.lowercase() == lower || it.name.lowercase() == lower }?.let { return it.id }
+
+        // 3. Strip voice and navigation prefixes
+        val cleaned = lower
+            .replace(Regex("^(i am at|i'm at|i want to go to|take me to|navigate to|go to|guide me to|directions to|route to|start from|from|to|at|in|near)\\s+"), "")
+            .trim()
+
+        nodes.firstOrNull { it.id.lowercase() == cleaned || it.name.lowercase() == cleaned }?.let { return it.id }
+
+        // 4. Aliases
+        val aliasMap = mapOf(
+            "lounge" to "Student Lounge",
+            "student lounge" to "Student Lounge",
+            "students lounge" to "Student Lounge",
+            "student's lounge" to "Student Lounge",
+            "library" to "Library",
+            "dept library" to "Library",
+            "department library" to "Library",
+            "washroom" to "Washroom",
+            "toilet" to "Washroom",
+            "restroom" to "Washroom",
+            "staff room" to "Staff Room",
+            "staff" to "Staff Room",
+            "staff wc" to "Staff WC",
+            "staff washroom" to "Staff WC",
+            "staff toilet" to "Staff WC",
+            "lift" to "Lift",
+            "elevator" to "Lift",
+            "stairs" to "Stairs (West)",
+            "staircase" to "Stairs (West)",
+            "stairs west" to "Stairs (West)",
+            "stairs (west)" to "Stairs (West)",
+            "stairs east" to "Stairs (East)",
+            "stairs (east)" to "Stairs (East)",
+            "balcony" to "Balcony",
+            // Pi node identifiers
+            "lh201" to "LH-201", "lh202" to "LH-202", "lh203" to "LH-203", "lh204" to "LH-204",
+            "lh205" to "LH-205", "lh206" to "LH-206", "lh207" to "LH-207",
+            "l208" to "L-208", "l209" to "L-209", "l210" to "L-210",
+            "l211" to "L-211", "l212" to "L-212", "l213" to "L-213",
+            "stairs_west" to "Stairs (West)", "stairs_east" to "Stairs (East)",
+        )
+        aliasMap[cleaned]?.let { return it }
+
+        // 5. Room / Lab numbers e.g. "206", "lh 206", "lh-206", "room 206", "lab 208", "l208"
+        val numberRegex = Regex("(?:lh|l|room|lab)?\\s*[-_]?\\s*(20[1-7]|2[0-1][0-3])")
+        val match = numberRegex.find(cleaned)
+        if (match != null) {
+            val num = match.groupValues[1].toIntOrNull()
+            if (num != null) {
+                if (num in 201..207) return "LH-$num"
+                if (num in 208..213) return "L-$num"
+            }
         }
 
-        // Student Lounge area connections (from ISE_FloorMap.jpeg)
-        addBi("Student Lounge", "J_Lounge", 8.26f, 0f, "Main hallway towards corridor")
-        addBi("Stairs", "J_Lounge", 3.50f, 90f, "Stairs access")
-        addBi("Lift", "J_Lounge", 3.00f, 270f, "Elevator lobby")
+        // 6. Substring match across user locations
+        for (node in userLocations) {
+            val nodeClean = node.name.lowercase().replace("-", "").replace(" ", "")
+            val qClean = cleaned.replace("-", "").replace(" ", "")
+            if (nodeClean.contains(qClean) || (qClean.length >= 3 && qClean.contains(nodeClean))) {
+                return node.id
+            }
+        }
 
-        // Main Corridor spine (ISE 2nd Floor layout)
-        addBi("J_Lounge", "J_1", 2.13f, 270f, "Main corridor segment 1")
-        addBi("J_1", "J_2", 5.60f, 270f, "Main corridor segment 2")
-        addBi("J_2", "J_3", 5.60f, 270f, "Main corridor segment 3")
-        addBi("J_3", "J_4", 4.00f, 270f, "Main corridor segment 4")
-        addBi("J_4", "J_5", 5.60f, 270f, "Main corridor segment 5")
-        addBi("J_5", "J_6", 5.60f, 270f, "Main corridor segment 6")
-        addBi("J_6", "J_7", 4.50f, 270f, "Corridor end segment")
+        return null
+    }
 
-        // Room connections off Corridor Junctions
-        addBi("J_1", "LH-201", 2.50f, 0f, "LH-201 entrance")
-        addBi("J_1", "L-208", 2.50f, 180f, "L-208 entrance")
-        addBi("J_1", "Library", 6.00f, 0f, "Library entrance")
+    val edges: List<MapEdge> = buildList {
+        fun bi(from: String, to: String, dist: Float, heading: Float, desc: String = "") {
+            add(MapEdge(from, to, dist, heading, desc))
+            add(MapEdge(to, from, dist, (heading + 180f) % 360f, desc))
+        }
 
-        addBi("J_2", "LH-202", 2.50f, 0f, "LH-202 entrance")
-        addBi("J_2", "L-209", 2.50f, 180f, "L-209 entrance")
-        addBi("J_2", "Staff Room", 4.20f, 180f, "Staff Room entrance")
+        // ── North corridor (east–west) ────────────────────────────────────────
+        // LH-207: 34ft deep → stub = 34ft/2 = 5.18 m
+        bi("LH-207",        "jn_top_w",     34*FT/2,  180f)
+        // LH-206: 36ft deep → stub = 36ft/2 = 5.49 m
+        bi("LH-206",        "jn_top_w",     36*FT/2,  180f)
+        // Washroom: 9 m wide → stub = 4.5 m
+        bi("Washroom",      "jn_top_w",     4.5f,     180f)
+        // jn_top_w → jn_top_mid: 9 + 6 = 15 m (map annotations)
+        bi("jn_top_w",      "jn_top_mid",   15.0f,     90f, "Staff Room on your right")
+        // LH-205: 26ft deep → stub = 26ft/2 = 3.96 m
+        bi("LH-205",        "jn_top_mid",   26*FT/2,    0f)
+        // Staff Room: 27ft deep → stub = 27ft/2 = 4.11 m
+        bi("Staff Room",    "jn_top_mid",   27*FT/2,    0f)
+        // Staff WC: stub = 2.0 m
+        bi("Staff WC",      "jn_top_mid",   2.0f,       0f)
+        // jn_top_mid → jn_top_stair: 3.5 + 6 + 9 = 18.5 m (map annotations)
+        bi("jn_top_mid",    "jn_top_stair", 18.5f,     90f, "Lift on your right")
+        // Stairs (East): 7 m from east wall
+        bi("Stairs (East)", "jn_top_stair", 7.0f,     180f)
+        // Lift: 7.5 m from east wall
+        bi("Lift",          "jn_top_stair", 7.5f,     180f)
 
-        addBi("J_3", "LH-203", 2.50f, 0f, "LH-203 entrance")
-        addBi("J_3", "L-210", 2.50f, 180f, "L-210 entrance")
-        addBi("J_3", "Staff WC", 3.10f, 180f, "Staff WC entrance")
+        // ── West vertical corridor (north–south) ──────────────────────────────
+        // jn_top_w → jn_l208: 2 m corridor gap
+        bi("jn_top_w",      "jn_l208",      2.0f,     180f)
+        // L-208: 26ft E-W depth → stub = 26ft/2 = 3.96 m (west side, heading east)
+        bi("L-208",         "jn_l208",      26*FT/2,   90f)
+        // L-213: 29ft E-W depth → stub = 29ft/2 = 4.42 m (east side, heading west)
+        bi("L-213",         "jn_l208",      29*FT/2,  270f)
+        // jn_l208 → jn_l209: L-208 N-S height = 29ft = 8.84 m
+        bi("jn_l208",       "jn_l209",      29*FT,    180f)
+        // L-209: 26ft E-W depth → stub = 26ft/2 = 3.96 m (west side)
+        bi("L-209",         "jn_l209",      26*FT/2,   90f)
+        // L-212: 29ft E-W depth → stub = 29ft/2 = 4.42 m (east side)
+        bi("L-212",         "jn_l209",      29*FT/2,  270f)
+        // jn_l209 → jn_l210: L-209 N-S height = 29ft = 8.84 m
+        bi("jn_l209",       "jn_l210",      29*FT,    180f)
+        // L-210: 36ft E-W depth → stub = 36ft/2 = 5.49 m (west side)
+        bi("L-210",         "jn_l210",      36*FT/2,   90f)
+        // L-211: 26ft E-W depth → stub = 26ft/2 = 3.96 m (east side)
+        bi("L-211",         "jn_l210",      26*FT/2,  270f)
+        // jn_l210 → jn_lift_w: 4.4 m (map annotation)
+        bi("jn_l210",       "jn_lift_w",    4.4f,     180f)
+        // Stairs (West): staircase 10 m wide → stub = 5.0 m
+        bi("Stairs (West)", "jn_lift_w",    5.0f,      90f)
+        // Balcony: extends west → stub = 9.0 m
+        bi("Balcony",       "jn_l210",      9.0f,      90f)
 
-        addBi("J_4", "LH-204", 2.50f, 0f, "LH-204 entrance")
-        addBi("J_4", "L-211", 2.50f, 180f, "L-211 entrance")
-        addBi("J_4", "Washroom", 3.50f, 180f, "Public Washroom entrance")
+        // ── South corridor (east–west, LH row) ───────────────────────────────
+        // jn_l208 → jn_lh204: 9 m (map annotation, first north-corridor segment)
+        bi("jn_l208",       "jn_lh204",     9.0f,      90f, "Staircase on your left")
+        // LH-204: 36ft deep → stub = 36ft/2 = 5.49 m
+        bi("LH-204",        "jn_lh204",     36*FT/2,    0f)
+        // jn_lh204 → jn_lh203: LH-204 width = 26ft = 7.92 m
+        bi("jn_lh204",      "jn_lh203",     26*FT,     90f)
+        // LH-203: 33ft deep → stub = 33ft/2 = 5.03 m
+        bi("LH-203",        "jn_lh203",     33*FT/2,    0f)
+        // jn_lh203 → jn_lh202: LH-203 width = 26ft = 7.92 m
+        bi("jn_lh203",      "jn_lh202",     26*FT,     90f)
+        // LH-202: 26ft deep → stub = 26ft/2 = 3.96 m
+        bi("LH-202",        "jn_lh202",     26*FT/2,    0f)
+        // jn_lh202 → jn_lh201: LH-202 width = 33ft = 10.06 m
+        bi("jn_lh202",      "jn_lh201",     33*FT,     90f)
+        // LH-201: 33ft deep → stub = 33ft/2 = 5.03 m
+        bi("LH-201",        "jn_lh201",     33*FT/2,    0f)
+        // jn_lh201 → jn_lounge: LH-201 width = 26ft = 7.92 m
+        bi("jn_lh201",      "jn_lounge",    26*FT,     90f)
+        // Library: 8ft deep → stub = 8ft/2 = 1.22 m
+        bi("Library",       "jn_lounge",    8*FT/2,   180f)
+        // Student Lounge: 25ft deep → stub = 25ft/2 = 3.81 m
+        bi("Student Lounge","jn_lounge",    25*FT/2,    0f)
+        // jn_lounge → jn_top_stair: Student Lounge width = 35ft = 10.67 m (north)
+        bi("jn_lounge",     "jn_top_stair", 35*FT,      0f, "Lift ahead")
 
-        addBi("J_5", "LH-205", 2.50f, 0f, "LH-205 entrance")
-        addBi("J_5", "L-212", 2.50f, 180f, "L-212 entrance")
-
-        addBi("J_6", "LH-206", 2.67f, 0f, "LH-206 entrance")
-        addBi("J_6", "L-213", 2.50f, 180f, "L-213 entrance")
-
-        addBi("J_7", "LH-207", 3.00f, 0f, "LH-207 entrance")
-        addBi("J_7", "Balcony", 5.00f, 270f, "Balcony exit")
+        // ── Cross-corridors (north–south) ─────────────────────────────────────
+        // jn_lh203 ↔ jn_top_mid: LH-203 depth = 33ft = 10.06 m
+        bi("jn_lh203",      "jn_top_mid",   33*FT,      0f)
+        // jn_lh202 ↔ jn_top_mid: LH-202 depth = 26ft = 7.92 m
+        bi("jn_lh202",      "jn_top_mid",   26*FT,      0f)
+        // jn_lh201 ↔ jn_top_stair: LH-201 depth = 33ft = 10.06 m
+        bi("jn_lh201",      "jn_top_stair", 33*FT,      0f)
     }
 
     private val adjacencyList: Map<String, List<MapEdge>> = edges.groupBy { it.fromId }
 
     fun calculateShortestPath(startId: String, destId: String): RouteResult? {
-        val startNode = nodesById[startId] ?: return null
-        val destNode = nodesById[destId] ?: return null
+        val actualStartId = resolveLocation(startId) ?: startId
+        val actualDestId  = resolveLocation(destId)  ?: destId
+        val startNode = nodesById[actualStartId] ?: return null
+        val destNode  = nodesById[actualDestId]  ?: return null
 
-        if (startId == destId) {
+        if (actualStartId == actualDestId) {
             return RouteResult(
                 startNode = startNode,
                 destinationNode = destNode,
                 totalDistanceMeters = 0f,
                 pathNodes = listOf(startNode),
-                steps = listOf(RouteStep("Destination: ${destNode.name}.", 0f, 0f, destNode.name)),
+                steps = listOf(RouteStep("You are already at ${destNode.name}.", 0f, 0f, destNode.name)),
             )
         }
 
-        // Dijkstra's Shortest Path Algorithm
-        val distances = mutableMapOf<String, Float>().withDefault { Float.POSITIVE_INFINITY }
-        val previousEdge = mutableMapOf<String, MapEdge>()
-        val pq = PriorityQueue<Pair<String, Float>>(compareBy { it.second })
+        val dist     = mutableMapOf<String, Float>().withDefault { Float.POSITIVE_INFINITY }
+        val prevEdge = mutableMapOf<String, MapEdge>()
+        val pq       = PriorityQueue<Pair<String, Float>>(compareBy { it.second })
 
-        distances[startId] = 0f
-        pq.add(startId to 0f)
+        dist[actualStartId] = 0f
+        pq.add(actualStartId to 0f)
 
         while (pq.isNotEmpty()) {
-            val top = pq.poll() ?: break
-            val currentId = top.first
-            val currentDist = top.second
-
-            if (currentDist > distances.getValue(currentId)) continue
-            if (currentId == destId) break
-
-            val neighbors = adjacencyList[currentId] ?: emptyList()
-            for (edge in neighbors) {
-                val newDist = currentDist + edge.distanceMeters
-                if (newDist < distances.getValue(edge.toId)) {
-                    distances[edge.toId] = newDist
-                    previousEdge[edge.toId] = edge
+            val (curId, curDist) = pq.poll() ?: break
+            if (curDist > dist.getValue(curId)) continue
+            if (curId == actualDestId) break
+            for (edge in adjacencyList[curId] ?: emptyList()) {
+                val newDist = curDist + edge.distanceMeters
+                if (newDist < dist.getValue(edge.toId)) {
+                    dist[edge.toId] = newDist
+                    prevEdge[edge.toId] = edge
                     pq.add(edge.toId to newDist)
                 }
             }
         }
 
-        if (!previousEdge.containsKey(destId)) {
-            return null
-        }
+        if (!prevEdge.containsKey(actualDestId)) return null
 
         val edgePath = mutableListOf<MapEdge>()
-        var curr = destId
-        while (curr != startId) {
-            val edge = previousEdge[curr] ?: break
-            edgePath.add(0, edge)
-            curr = edge.fromId
+        var cur = actualDestId
+        while (cur != actualStartId) {
+            val e = prevEdge[cur] ?: break
+            edgePath.add(0, e)
+            cur = e.fromId
         }
 
         val pathNodes = mutableListOf(startNode)
-        for (edge in edgePath) {
-            nodesById[edge.toId]?.let { pathNodes.add(it) }
-        }
-
-        val totalDistance = distances.getValue(destId)
-        val steps = generateTurnByTurnInstructions(edgePath, destNode.name)
+        for (e in edgePath) nodesById[e.toId]?.let { pathNodes.add(it) }
 
         return RouteResult(
             startNode = startNode,
             destinationNode = destNode,
-            totalDistanceMeters = totalDistance,
+            totalDistanceMeters = dist.getValue(actualDestId),
             pathNodes = pathNodes,
-            steps = steps,
+            steps = generateSteps(edgePath, destNode.name),
         )
     }
 
-    private fun generateTurnByTurnInstructions(
-        edges: List<MapEdge>,
-        destinationName: String,
-    ): List<RouteStep> {
-        if (edges.isEmpty()) return emptyList()
-
+    private fun generateSteps(edgePath: List<MapEdge>, destinationName: String): List<RouteStep> {
+        if (edgePath.isEmpty()) return emptyList()
         val steps = mutableListOf<RouteStep>()
-
-        for (i in edges.indices) {
-            val edge = edges[i]
+        for (i in edgePath.indices) {
+            val edge = edgePath[i]
             val targetName = nodesById[edge.toId]?.name ?: edge.toId
-
-            val instructionText = if (i == 0) {
-                "Walk straight for %.2f m.".format(edge.distanceMeters)
+            val instruction = if (i == 0) {
+                "Walk straight for %.1f metres.".format(edge.distanceMeters)
             } else {
-                val prevEdge = edges[i - 1]
-                val turnAngle = normalizeAngle(edge.headingDegrees - prevEdge.headingDegrees)
-
+                val turn = normalizeAngle(edge.headingDegrees - edgePath[i - 1].headingDegrees)
                 when {
-                    turnAngle in -30f..30f -> "Continue straight for %.2f m.".format(edge.distanceMeters)
-                    turnAngle in 30f..150f -> "Turn right.\nWalk %.2f m.".format(edge.distanceMeters)
-                    turnAngle in -150f..-30f -> "Turn left.\nWalk %.2f m.".format(edge.distanceMeters)
-                    else -> "Turn around.\nWalk %.2f m.".format(edge.distanceMeters)
+                    turn in -30f..30f   -> "Continue straight for %.1f metres.".format(edge.distanceMeters)
+                    turn in 30f..150f   -> "Turn right, then walk %.1f metres.".format(edge.distanceMeters)
+                    turn in -150f..-30f -> "Turn left, then walk %.1f metres.".format(edge.distanceMeters)
+                    else                -> "Turn around, then walk %.1f metres.".format(edge.distanceMeters)
                 }
             }
-
-            steps.add(
-                RouteStep(
-                    instruction = instructionText,
-                    distanceMeters = edge.distanceMeters,
-                    headingDegrees = edge.headingDegrees,
-                    targetNodeName = targetName,
-                ),
-            )
+            steps.add(RouteStep(instruction, edge.distanceMeters, edge.headingDegrees, targetName))
         }
-
-        steps.add(
-            RouteStep(
-                instruction = "Destination: $destinationName.",
-                distanceMeters = 0f,
-                headingDegrees = edges.last().headingDegrees,
-                targetNodeName = destinationName,
-            ),
-        )
-
+        steps.add(RouteStep("You have arrived at $destinationName.", 0f, edgePath.last().headingDegrees, destinationName))
         return steps
     }
 

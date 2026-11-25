@@ -27,6 +27,7 @@ Wiring:
 
 import math
 import time
+from typing import Optional
 
 import smbus2
 
@@ -39,7 +40,8 @@ from config import (
     HEADING_ALPHA,
 )
 
-bus = smbus2.SMBus(1)
+# Bus opened lazily inside init_mpu() so import never crashes without hardware
+bus = None
 
 # ── Calibration offsets (populated by init_mpu) ───────────────────────────────
 _offset_ax: float = 0.0
@@ -52,17 +54,15 @@ _mag_available: bool = False
 # ── Hardware access ────────────────────────────────────────────────────────────
 
 def init_mpu() -> None:
-    """
-    Wake the MPU9250, enable magnetometer bypass, calibrate offsets.
-    Call once at startup before any other function.
-    Keep the device still during the ~2 s calibration window.
-    """
-    global _offset_ax, _offset_ay, _offset_az, _offset_gz, _mag_available
+    global bus, _offset_ax, _offset_ay, _offset_az, _offset_gz, _mag_available
+
+    try:
+        bus = smbus2.SMBus(1)
+    except Exception as e:
+        raise OSError(f"Cannot open I2C bus: {e}. Check wiring and raspi-config.") from e
 
     bus.write_byte_data(MPU_ADDR, PWR_MGMT_1, 0)
     time.sleep(0.1)
-
-    # Enable I2C bypass so AK8963 is directly accessible on the bus
     try:
         bus.write_byte_data(MPU_ADDR, 0x37, 0x02)   # INT_PIN_CFG
         time.sleep(0.05)
@@ -129,7 +129,7 @@ def read_raw_imu() -> tuple[float, float, float, float]:
     )
 
 
-def read_magnetometer() -> tuple[float, float, float] | None:
+def read_magnetometer() -> Optional[tuple[float, float, float]]:
     """Returns (mx, my, mz) in µT, or None if magnetometer unavailable."""
     if not _mag_available:
         return None

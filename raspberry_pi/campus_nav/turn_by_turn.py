@@ -153,12 +153,12 @@ class TurnByTurnEngine:
         
         # GPS tracking
         self._gps_history: deque = deque(maxlen=10)  # recent GPS speeds for ETA
-        self._last_gps_lat: float | None = None
-        self._last_gps_lon: float | None = None
+        self._last_gps_lat: Optional[float] = None
+        self._last_gps_lon: Optional[float] = None
         self._last_gps_time: float = 0.0
         
         # Announcement tracking
-        self._last_announcement: str | None = None
+        self._last_announcement: Optional[str] = None
         self._last_announcement_time: float = 0.0
         self._announced_distances: set[int] = set()  # distances where we've announced
         

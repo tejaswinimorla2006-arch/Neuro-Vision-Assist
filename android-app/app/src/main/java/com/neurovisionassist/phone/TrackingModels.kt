@@ -19,7 +19,6 @@ data class RoutePlannerState(
     val selectedStartNodeId: String = "Student Lounge",
     val selectedDestNodeId: String = "LH-206",
     val calculatedRoute: RouteResult? = null,
-    val routeId: String? = null,
     val isNavigating: Boolean = false,
     val isPaused: Boolean = false,
     val currentStepIndex: Int = 0,
@@ -28,14 +27,11 @@ data class RoutePlannerState(
     val expectedHeadingDegrees: Float? = null,
     val mapHeadingOffsetDegrees: Float = 0f,
     val offRouteWarning: String? = null,
-    val piHost: String = "10.154.163.126",
+    val piHost: String = "10.67.114.127",
     val piPort: Int = 8765,
     val piConnectionStatus: String = "Disconnected",
     val lastSentMessage: String = "None",
     val lastPiResponse: String = "None",
-    val phoneServerPort: Int = 8080,
-    val phoneServerStatus: String = "Active",
-    val phoneIpAddress: String = "127.0.0.1",
 )
 
 data class TrackingUiState(

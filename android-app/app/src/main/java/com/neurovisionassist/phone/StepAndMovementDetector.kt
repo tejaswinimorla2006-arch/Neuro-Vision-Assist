@@ -10,11 +10,22 @@ class StepAndMovementDetector(
     var isTesting = false
         private set
 
+    // Configurable step length (Default: 0.48m per stride)
+    var configurableStepLengthMeters: Float = AVERAGE_STEP_LENGTH
+
     private var stepCount = 0
     private var estimatedDistanceMeters = 0f
     private var lastStepLengthMeters = 0f
     private var motionState = "Stopped"
     private var lastStepIntervalMs = 0L
+
+    private var lastStepTimestampNanos = 0L
+    private var filteredAccel = 9.81f
+    private var prevFilteredAccel = 9.81f
+    private var prevPrevFilteredAccel = 9.81f
+
+    private var stepMinAccel = 9.81f
+    private var stepMaxAccel = 9.81f
 
     private val accelWindow = FloatArray(20)
     private var windowIndex = 0
@@ -44,6 +55,12 @@ class StepAndMovementDetector(
         lastStepLengthMeters = 0f
         lastStepIntervalMs = 0L
         motionState = if (isTesting) "Stationary" else "Stopped"
+        lastStepTimestampNanos = 0L
+        filteredAccel = 9.81f
+        prevFilteredAccel = 9.81f
+        prevPrevFilteredAccel = 9.81f
+        stepMinAccel = 9.81f
+        stepMaxAccel = 9.81f
         windowIndex = 0
         windowFilled = false
         updateUi()
@@ -53,12 +70,19 @@ class StepAndMovementDetector(
         accel: VectorReading?,
         gyro: VectorReading?,
         heading: Float?,
+        timestampNanos: Long,
     ) {
         if (accel == null) return
 
         val accelMag = sqrt(accel.x * accel.x + accel.y * accel.y + accel.z * accel.z)
         val gyroMag = if (gyro != null) sqrt(gyro.x * gyro.x + gyro.y * gyro.y + gyro.z * gyro.z) else 0f
 
+        // Exponential low-pass filter
+        prevPrevFilteredAccel = prevFilteredAccel
+        prevFilteredAccel = filteredAccel
+        filteredAccel = ALPHA * filteredAccel + (1f - ALPHA) * accelMag
+
+        // Update sliding window for variance-based stationary detection
         accelWindow[windowIndex] = accelMag
         windowIndex = (windowIndex + 1) % accelWindow.size
         if (windowIndex == 0) windowFilled = true
@@ -71,6 +95,8 @@ class StepAndMovementDetector(
                 motionState = "Stationary"
                 Log.d(TAG, "Motion state changed to: Stationary")
             }
+            stepMinAccel = filteredAccel
+            stepMaxAccel = filteredAccel
             updateUi()
             return
         } else {
@@ -80,19 +106,51 @@ class StepAndMovementDetector(
             }
         }
 
-        updateUi()
-    }
+        if (filteredAccel < stepMinAccel) stepMinAccel = filteredAccel
+        if (filteredAccel > stepMaxAccel) stepMaxAccel = filteredAccel
 
-    fun processStepCount(newSteps: Int) {
-        if (!isTesting || newSteps <= 0) return
+        val isPeak = prevFilteredAccel > prevPrevFilteredAccel &&
+                prevFilteredAccel > filteredAccel &&
+                prevFilteredAccel > PEAK_THRESHOLD
 
-        stepCount += newSteps
-        estimatedDistanceMeters = StepDistance.metersForSteps(stepCount)
-        lastStepLengthMeters = StepDistance.STRIDE_LENGTH_METERS
-        updateUi()
-        for (step in 0 until newSteps) {
-            onStepDetected?.invoke(StepDistance.STRIDE_LENGTH_METERS)
+        if (isPeak && lastStepTimestampNanos > 0) {
+            val intervalNanos = timestampNanos - lastStepTimestampNanos
+            val intervalMs = intervalNanos / 1_000_000
+
+            if (intervalMs in MIN_STEP_INTERVAL_MS..MAX_STEP_INTERVAL_MS) {
+                // Use configured stride length (0.48m per step)
+                val stepLength = configurableStepLengthMeters
+
+                stepCount++
+                estimatedDistanceMeters += stepLength
+                lastStepLengthMeters = stepLength
+                lastStepIntervalMs = intervalMs
+                lastStepTimestampNanos = timestampNanos
+
+                Log.d(
+                    TAG,
+                    "Step #$stepCount detected | StepLength: ${"%.2f".format(stepLength)}m | " +
+                            "TotalDistance: ${"%.2f".format(estimatedDistanceMeters)}m | Heading: ${heading?.let { "%.1f".format(it) } ?: "--"} deg",
+                )
+
+                onStepDetected?.invoke(stepLength)
+
+                stepMinAccel = filteredAccel
+                stepMaxAccel = filteredAccel
+                updateUi()
+                return
+            } else if (intervalMs > MAX_STEP_INTERVAL_MS) {
+                lastStepTimestampNanos = timestampNanos
+                stepMinAccel = filteredAccel
+                stepMaxAccel = filteredAccel
+            }
+        } else if (isPeak && lastStepTimestampNanos == 0L) {
+            lastStepTimestampNanos = timestampNanos
+            stepMinAccel = filteredAccel
+            stepMaxAccel = filteredAccel
         }
+
+        updateUi()
     }
 
     private fun calculateVariance(data: FloatArray, size: Int): Float {
@@ -125,13 +183,12 @@ class StepAndMovementDetector(
 
     companion object {
         private const val TAG = "MovementTracker"
+        const val AVERAGE_STEP_LENGTH = 0.48f // Measured average stride length in metres
+        private const val ALPHA = 0.75f
+        private const val PEAK_THRESHOLD = 10.5f
+        private const val MIN_STEP_INTERVAL_MS = 300L
+        private const val MAX_STEP_INTERVAL_MS = 2500L
         private const val STATIONARY_VARIANCE_THRESHOLD = 0.25f
         private const val STATIONARY_GYRO_THRESHOLD = 0.5f
     }
-}
-
-object StepDistance {
-    const val STRIDE_LENGTH_METERS = 0.48f
-
-    fun metersForSteps(steps: Int): Float = steps.coerceAtLeast(0) * STRIDE_LENGTH_METERS
 }

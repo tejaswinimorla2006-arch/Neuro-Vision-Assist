@@ -6,6 +6,7 @@ import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,32 +22,25 @@ import com.google.ar.core.exceptions.UnavailableDeviceNotCompatibleException
 import com.google.ar.core.exceptions.UnavailableException
 import com.google.ar.core.exceptions.UnavailableSdkTooOldException
 import com.google.ar.core.exceptions.UnavailableUserDeclinedInstallationException
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import org.json.JSONObject
-import java.util.LinkedHashSet
 import java.util.Locale
-import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     private val uiState = mutableStateOf(TrackingUiState())
     private var arSession: Session? = null
     private var cameraView: GLSurfaceView? = null
-    private var httpServer: AppHttpServer? = null
     private lateinit var movementDetector: StepAndMovementDetector
     private lateinit var waypointTracker: AutomaticWaypointTracker
     private lateinit var piCommunicator: PiCommunicator
+    private var commandServer: PhoneCommandServer? = null
+    private var appHttpServer: AppHttpServer? = null
     private var sensorTracker: PhoneSensorTracker? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var pendingSpeech = false
     private var activityResumed = false
-    private var pendingNavigationStart = false
     private var userRequestedArInstall = true
     private var arInstallPromptShown = false
     private var isArSupported: Boolean? = null
-    private val handledPiCommandIds = LinkedHashSet<String>()
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -58,29 +52,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val activityRecognitionPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            startPhoneSensors()
-            if (pendingNavigationStart) {
-                pendingNavigationStart = false
-                beginNavigation()
-            }
-        } else {
-            pendingNavigationStart = false
-            updateState {
-                copy(sensorStatus = "Phone step counter permission denied; navigation distance is unavailable.")
-            }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         piCommunicator = PiCommunicator(
-            lifecycleScope,
-            { _, statusText, lastSent, lastResp ->
+            scope = lifecycleScope,
+            onConnectionStatusUpdate = { isConnected, statusText, lastSent, lastResp ->
                 updateState {
                     copy(
                         routePlanner = routePlanner.copy(
@@ -91,8 +68,29 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             },
-            ::sendNavigationSnapshot,
+            onStartNavigationTriggered = {
+                startNavigation()
+            },
+            onSetStartCallback = { startId ->
+                updateState {
+                    copy(routePlanner = routePlanner.copy(selectedStartNodeId = startId))
+                }
+            },
+            onSetDestinationCallback = { destId ->
+                updateState {
+                    copy(routePlanner = routePlanner.copy(selectedDestNodeId = destId))
+                }
+                calculateRoute()
+            }
         )
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    requestPermissions(arrayOf(Manifest.permission.ACTIVITY_RECOGNITION), 101)
+                }
+            }
+        }
 
         waypointTracker = AutomaticWaypointTracker(::updateState, ::onLocalSpeakInstruction) { payload ->
             sendEventToPi(payload)
@@ -111,6 +109,102 @@ class MainActivity : ComponentActivity() {
                 waypointTracker.checkHeadingAndRoute(calHeading, uiState.value)
             }
         }, movementDetector)
+
+        // Start background command server on port 8888 for voice commands and Pi navigation requests
+        commandServer = PhoneCommandServer(
+            port = 8888,
+            onCommandReceived = { command ->
+                runOnUiThread { handleVoiceCommand(command) }
+            },
+            onNavigateRequested = { source, destination ->
+                val startId = IndoorMapRepository.resolveLocationId(source)
+                val destId = IndoorMapRepository.resolveLocationId(destination)
+                val routeResult = IndoorMapRepository.calculateShortestPath(startId, destId)
+                if (routeResult != null && routeResult.steps.isNotEmpty()) {
+                    runOnUiThread {
+                        updateState {
+                            copy(
+                                selectedTab = 0,
+                                routePlanner = routePlanner.copy(
+                                    selectedStartNodeId = routeResult.startNode.id,
+                                    selectedDestNodeId = routeResult.destinationNode.id,
+                                    calculatedRoute = routeResult,
+                                    currentStepIndex = 0,
+                                    distanceWalkedOnCurrentStep = 0f,
+                                    remainingRouteDistanceMeters = routeResult.totalDistanceMeters,
+                                    isNavigating = true,
+                                )
+                            )
+                        }
+                        tts?.speak("Navigation started from ${routeResult.startNode.name} to ${routeResult.destinationNode.name}.", TextToSpeech.QUEUE_FLUSH, null, "pi-nav")
+                    }
+                }
+                routeResult
+            }
+        ).apply { start() }
+
+        // Start AppHttpServer on port 8080 bound to 0.0.0.0 for Pi HTTP API (/ping, /navigate)
+        appHttpServer = AppHttpServer(
+            port = 8080,
+            onNavigateRequested = { source, destination ->
+                val startId = IndoorMapRepository.resolveLocationId(source)
+                val destId = IndoorMapRepository.resolveLocationId(destination)
+                val routeResult = IndoorMapRepository.calculateShortestPath(startId, destId)
+                val routeId = "route_${System.currentTimeMillis()}"
+                if (routeResult != null && routeResult.steps.isNotEmpty()) {
+                    runOnUiThread {
+                        updateState {
+                            copy(
+                                selectedTab = 0,
+                                isTracking = true,
+                                routePlanner = routePlanner.copy(
+                                    selectedStartNodeId = routeResult.startNode.id,
+                                    selectedDestNodeId = routeResult.destinationNode.id,
+                                    calculatedRoute = routeResult,
+                                    currentStepIndex = 0,
+                                    distanceWalkedOnCurrentStep = 0f,
+                                    remainingRouteDistanceMeters = routeResult.totalDistanceMeters,
+                                    isNavigating = true,
+                                )
+                            )
+                        }
+                        sensorTracker?.start(windowManager.defaultDisplay.rotation)
+                        movementDetector.startTest()
+                        tts?.speak("Navigation started from ${routeResult.startNode.name} to ${routeResult.destinationNode.name}.", TextToSpeech.QUEUE_FLUSH, null, "app-http-nav")
+                    }
+
+                    val currentHost = uiState.value.routePlanner.piHost
+                    val currentPort = uiState.value.routePlanner.piPort
+                    val firstStep = routeResult.steps.firstOrNull()
+                    val routeReadyPayload = NavigationPayload(
+                        type = "ROUTE_READY",
+                        instruction = firstStep?.instruction ?: "",
+                        distanceMeters = firstStep?.distanceMeters ?: 0f,
+                        remainingDistanceMeters = routeResult.totalDistanceMeters,
+                        stepDistance = firstStep?.distanceMeters ?: 0f,
+                        currentStep = 1,
+                        totalSteps = routeResult.steps.size,
+                        currentNode = routeResult.startNode.name,
+                        nextNode = firstStep?.targetNodeName ?: routeResult.destinationNode.name
+                    )
+                    piCommunicator.sendNavigationEvent(currentHost, currentPort, routeReadyPayload)
+
+                    val navStartedPayload = NavigationPayload(
+                        type = "NAVIGATION_STARTED",
+                        instruction = "Navigation started: ${routeResult.startNode.name} to ${routeResult.destinationNode.name}",
+                        distanceMeters = firstStep?.distanceMeters ?: 0f,
+                        remainingDistanceMeters = routeResult.totalDistanceMeters,
+                        stepDistance = firstStep?.distanceMeters ?: 0f,
+                        currentStep = 1,
+                        totalSteps = routeResult.steps.size,
+                        currentNode = routeResult.startNode.name,
+                        nextNode = firstStep?.targetNodeName ?: routeResult.destinationNode.name
+                    )
+                    piCommunicator.sendNavigationEvent(currentHost, currentPort, navStartedPayload)
+                }
+                if (routeResult != null) Pair(routeResult, routeId) else null
+            }
+        ).apply { start() }
 
         tts = TextToSpeech(this) { result ->
             ttsReady = result == TextToSpeech.SUCCESS
@@ -154,12 +248,6 @@ class MainActivity : ComponentActivity() {
                 onTestPiConnection = ::testPiConnection,
             )
         }
-
-        val localIp = AppHttpServer.getLocalIpAddress()
-        updateState { copy(routePlanner = routePlanner.copy(phoneIpAddress = localIp, phoneServerPort = 8080)) }
-
-        startHttpServer()
-        startPiCommandPolling()
     }
 
     override fun onResume() {
@@ -175,7 +263,7 @@ class MainActivity : ComponentActivity() {
             if (session != null) {
                 resumeTracking(session)
             } else {
-                startPhoneSensors()
+                sensorTracker?.start(windowManager.defaultDisplay.rotation)
             }
         }
     }
@@ -183,24 +271,77 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         activityResumed = false
         cameraView?.onPause()
-        if (!uiState.value.routePlanner.isNavigating) sensorTracker?.stop()
+        sensorTracker?.stop()
         runCatching { arSession?.pause() }
         super.onPause()
     }
 
     override fun onDestroy() {
+        commandServer?.stop()
+        commandServer = null
+        appHttpServer?.stop()
+        appHttpServer = null
         cameraView?.onPause()
         cameraView = null
         sensorTracker?.stop()
-        piCommunicator.close()
-        httpServer?.stop()
-        httpServer = null
         arSession?.close()
         arSession = null
         tts?.stop()
         tts?.shutdown()
         tts = null
         super.onDestroy()
+    }
+
+    private fun handleVoiceCommand(commandText: String) {
+        val lower = commandText.lowercase().trim()
+        Log.d("MainActivity", "Processing voice command from Pi: '$commandText'")
+
+        when {
+            lower.contains("pause") -> pauseNavigation()
+            lower.contains("resume") -> resumeNavigation()
+            lower.contains("cancel") || lower.contains("stop navigation") -> cancelNavigation()
+            else -> {
+                // Find destination node in map matching voice command
+                val matchedNode = IndoorMapRepository.userLocations.firstOrNull { node ->
+                    lower.contains(node.name.lowercase()) || lower.contains(node.id.lowercase())
+                } ?: run {
+                    val alias = when {
+                        lower.contains("206") -> "LH-206"
+                        lower.contains("201") -> "LH-201"
+                        lower.contains("202") -> "LH-202"
+                        lower.contains("203") -> "LH-203"
+                        lower.contains("204") -> "LH-204"
+                        lower.contains("205") -> "LH-205"
+                        lower.contains("207") -> "LH-207"
+                        lower.contains("208") -> "L-208"
+                        lower.contains("209") -> "L-209"
+                        lower.contains("210") -> "L-210"
+                        lower.contains("211") -> "L-211"
+                        lower.contains("212") -> "L-212"
+                        lower.contains("213") -> "L-213"
+                        lower.contains("lounge") -> "Student Lounge"
+                        lower.contains("library") -> "Library"
+                        lower.contains("staff") -> "Staff Room"
+                        lower.contains("washroom") || lower.contains("toilet") -> "Washroom"
+                        lower.contains("balcony") -> "Balcony"
+                        lower.contains("lift") || lower.contains("elevator") -> "Lift"
+                        lower.contains("stairs") -> "Stairs"
+                        else -> null
+                    }
+                    alias?.let { name -> IndoorMapRepository.userLocations.firstOrNull { it.name == name } }
+                }
+
+                if (matchedNode != null) {
+                    updateState {
+                        copy(routePlanner = routePlanner.copy(selectedDestNodeId = matchedNode.id))
+                    }
+                    calculateRoute()
+                    startNavigation()
+                } else {
+                    Log.w("MainActivity", "Could not match destination for voice command: '$commandText'")
+                }
+            }
+        }
     }
 
     private fun startTracking() {
@@ -229,7 +370,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startMovementTest() {
-        startPhoneSensors(requestPermission = true)
+        sensorTracker?.start(windowManager.defaultDisplay.rotation)
         movementDetector.startTest()
         updateState {
             copy(
@@ -251,12 +392,10 @@ class MainActivity : ComponentActivity() {
         val startId = uiState.value.routePlanner.selectedStartNodeId
         val destId = uiState.value.routePlanner.selectedDestNodeId
         val route = IndoorMapRepository.calculateShortestPath(startId, destId)
-        val routeId = route?.let { UUID.randomUUID().toString() }
         updateState {
             copy(
                 routePlanner = routePlanner.copy(
                     calculatedRoute = route,
-                    routeId = routeId,
                     isNavigating = false,
                     isPaused = false,
                     currentStepIndex = 0,
@@ -267,71 +406,59 @@ class MainActivity : ComponentActivity() {
                 ),
             )
         }
-        if (route != null && routeId != null) {
-            val planner = uiState.value.routePlanner
-            piCommunicator.sendRouteReady(planner.piHost, planner.piPort, route, routeId)
-        } else {
-            sendEventToPi(
-                NavigationPayload(
-                    type = "ROUTE_ERROR",
-                    instruction = "Android could not calculate a route from $startId to $destId.",
-                ),
-            )
-        }
     }
 
     private fun startNavigation() {
-        if (uiState.value.routePlanner.isNavigating) return
-        val route = uiState.value.routePlanner.calculatedRoute ?: return
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED
-        ) {
-            pendingNavigationStart = true
-            activityRecognitionPermissionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
+        val routePlannerState = uiState.value.routePlanner
+        val startId = routePlannerState.selectedStartNodeId
+        val destId = routePlannerState.selectedDestNodeId
+
+        // Recalculate and validate route from latest selected start and destination
+        val route = IndoorMapRepository.calculateShortestPath(startId, destId)
+        if (route == null || route.steps.isEmpty() || route.destinationNode.id != destId) {
+            Log.e("MainActivity", "startNavigation() aborted: Invalid, unreachable, or stale route from '$startId' to '$destId'.")
+            updateState {
+                copy(
+                    message = "Cannot start navigation: Invalid or unreachable route from $startId to $destId.",
+                    routePlanner = routePlanner.copy(isNavigating = false, calculatedRoute = null)
+                )
+            }
             return
         }
-        beginNavigation()
-    }
 
-    private fun beginNavigation() {
-        val route = uiState.value.routePlanner.calculatedRoute ?: return
-        startPhoneSensors()
-        movementDetector.startTest()
-
-        val firstStep = route.steps.firstOrNull()
-        val firstInstruction = firstStep?.instruction
+        Log.d("MainActivity", "startNavigation() validated successfully. Start: $startId, Dest: $destId, Route Dest: ${route.destinationNode.name}, Total Dist: ${route.totalDistanceMeters}m")
 
         updateState {
             copy(
                 routePlanner = routePlanner.copy(
+                    calculatedRoute = route,
                     isNavigating = true,
                     isPaused = false,
                     currentStepIndex = 0,
                     distanceWalkedOnCurrentStep = 0f,
                     remainingRouteDistanceMeters = route.totalDistanceMeters,
-                    expectedHeadingDegrees = firstStep?.headingDegrees,
+                    expectedHeadingDegrees = route.steps.firstOrNull()?.headingDegrees,
                     offRouteWarning = null,
                 ),
             )
         }
 
-        // Send NAVIGATION_STARTED and first NAVIGATION_INSTRUCTION event to Pi
+        sensorTracker?.start(windowManager.defaultDisplay.rotation)
+        movementDetector.startTest()
+
+        val firstStep = route.steps.firstOrNull()
+        val firstInstruction = firstStep?.instruction
         val speechText = firstInstruction?.replace("\n", " ") ?: "Starting navigation."
+
         val payload = NavigationPayload(
             type = "NAVIGATION_STARTED",
             instruction = speechText,
-            distanceRemainingMeters = route.totalDistanceMeters,
-            currentLocation = route.startNode.name,
-            nextLocation = firstStep?.targetNodeName ?: route.destinationNode.name,
+            distanceMeters = firstStep?.distanceMeters ?: 0f,
+            remainingDistanceMeters = route.totalDistanceMeters,
+            currentNode = route.startNode.name,
+            nextNode = firstStep?.targetNodeName ?: route.destinationNode.name,
             heading = uiState.value.headingDegrees,
             expectedHeading = firstStep?.headingDegrees,
-            routeId = uiState.value.routePlanner.routeId,
-            currentStepIndex = 0,
-            distanceWalkedOnCurrentStep = 0f,
-            travelledDistanceMeters = 0f,
-            isNavigating = true,
-            isPaused = false,
         )
         sendEventToPi(payload)
     }
@@ -345,20 +472,16 @@ class MainActivity : ComponentActivity() {
             )
         }
         val route = uiState.value.routePlanner.calculatedRoute
+        val currentStep = route?.steps?.getOrNull(uiState.value.routePlanner.currentStepIndex)
         sendEventToPi(
             NavigationPayload(
                 type = "NAVIGATION_PAUSED",
                 instruction = "Navigation paused.",
-                distanceRemainingMeters = uiState.value.routePlanner.remainingRouteDistanceMeters,
-                currentLocation = route?.startNode?.name ?: "",
-                nextLocation = route?.destinationNode?.name ?: "",
+                distanceMeters = currentStep?.distanceMeters ?: 0f,
+                remainingDistanceMeters = uiState.value.routePlanner.remainingRouteDistanceMeters,
+                currentNode = currentStep?.targetNodeName ?: route?.startNode?.name ?: "",
+                nextNode = route?.destinationNode?.name ?: "",
                 heading = uiState.value.headingDegrees,
-                routeId = uiState.value.routePlanner.routeId,
-                currentStepIndex = uiState.value.routePlanner.currentStepIndex,
-                distanceWalkedOnCurrentStep = uiState.value.routePlanner.distanceWalkedOnCurrentStep,
-                travelledDistanceMeters = route?.totalDistanceMeters?.minus(uiState.value.routePlanner.remainingRouteDistanceMeters),
-                isNavigating = true,
-                isPaused = true,
             ),
         )
     }
@@ -379,18 +502,11 @@ class MainActivity : ComponentActivity() {
             NavigationPayload(
                 type = "NAVIGATION_RESUMED",
                 instruction = instruction,
-                distanceRemainingMeters = uiState.value.routePlanner.remainingRouteDistanceMeters,
-                currentLocation = currentStep?.targetNodeName ?: route?.startNode?.name ?: "",
-                nextLocation = route?.steps?.getOrNull(uiState.value.routePlanner.currentStepIndex + 1)?.targetNodeName
-                    ?: route?.destinationNode?.name
-                    ?: "",
+                distanceMeters = currentStep?.distanceMeters ?: 0f,
+                remainingDistanceMeters = uiState.value.routePlanner.remainingRouteDistanceMeters,
+                currentNode = currentStep?.targetNodeName ?: route?.startNode?.name ?: "",
+                nextNode = route?.destinationNode?.name ?: "",
                 heading = uiState.value.headingDegrees,
-                routeId = uiState.value.routePlanner.routeId,
-                currentStepIndex = uiState.value.routePlanner.currentStepIndex,
-                distanceWalkedOnCurrentStep = uiState.value.routePlanner.distanceWalkedOnCurrentStep,
-                travelledDistanceMeters = route?.totalDistanceMeters?.minus(uiState.value.routePlanner.remainingRouteDistanceMeters),
-                isNavigating = true,
-                isPaused = false,
             ),
         )
     }
@@ -412,97 +528,13 @@ class MainActivity : ComponentActivity() {
             NavigationPayload(
                 type = "NAVIGATION_CANCELLED",
                 instruction = "Navigation cancelled.",
-                distanceRemainingMeters = 0f,
-                currentLocation = route?.startNode?.name ?: "",
-                nextLocation = "",
+                distanceMeters = 0f,
+                remainingDistanceMeters = 0f,
+                currentNode = route?.startNode?.name ?: "",
+                nextNode = "",
                 heading = uiState.value.headingDegrees,
-                routeId = uiState.value.routePlanner.routeId,
-                currentStepIndex = uiState.value.routePlanner.currentStepIndex,
-                isNavigating = false,
-                isPaused = false,
             ),
         )
-    }
-
-    private fun startPiCommandPolling() {
-        lifecycleScope.launch {
-            while (isActive) {
-                delay(1500)
-                val host = uiState.value.routePlanner.piHost
-                val port = uiState.value.routePlanner.piPort
-                piCommunicator.pollCommand(host, port) { command ->
-                    handlePiCommand(command)
-                }
-            }
-        }
-    }
-
-    private fun handlePiCommand(command: JSONObject) {
-        val commandId = command.optString("command_id")
-        val type = command.optString("type")
-        if (commandId.isNotEmpty()) {
-            if (!handledPiCommandIds.add(commandId)) return
-            if (handledPiCommandIds.size > MAX_HANDLED_COMMANDS) {
-                val iterator = handledPiCommandIds.iterator()
-                iterator.next()
-                iterator.remove()
-            }
-        }
-        when (type) {
-            "SET_START" -> {
-                val id = command.optString("node_id").ifEmpty { command.optString("label") }
-                updateState { copy(routePlanner = routePlanner.copy(selectedStartNodeId = id)) }
-            }
-            "SET_DESTINATION" -> {
-                val id = command.optString("node_id").ifEmpty { command.optString("label") }
-                updateState { copy(routePlanner = routePlanner.copy(selectedDestNodeId = id)) }
-            }
-            "CALCULATE_ROUTE" -> calculateRoute()
-            "START_NAVIGATION" -> startNavigation()
-            "NAVIGATE" -> navigateFromPi(command)
-        }
-    }
-
-    private fun navigateFromPi(command: JSONObject) {
-        val rawStart = command.optString("start_node_id").ifBlank {
-            command.optString("start_label")
-        }
-        val rawDestination = command.optString("destination_node_id").ifBlank {
-            command.optString("destination_label")
-        }
-        val startId = IndoorMapRepository.resolveLocation(rawStart)
-        val destinationId = IndoorMapRepository.resolveLocation(rawDestination)
-        if (startId == null || destinationId == null) {
-            val missing = buildList {
-                if (startId == null) add("start '$rawStart'")
-                if (destinationId == null) add("destination '$rawDestination'")
-            }.joinToString(" and ")
-            sendEventToPi(
-                NavigationPayload(
-                    type = "ROUTE_ERROR",
-                    instruction = "Android could not recognize $missing.",
-                ),
-            )
-            return
-        }
-
-        updateState {
-            copy(
-                selectedTab = 2,
-                routePlanner = routePlanner.copy(
-                    selectedStartNodeId = startId,
-                    selectedDestNodeId = destinationId,
-                    calculatedRoute = null,
-                    routeId = null,
-                    isNavigating = false,
-                    isPaused = false,
-                ),
-            )
-        }
-        calculateRoute()
-        if (uiState.value.routePlanner.calculatedRoute != null) {
-            startNavigation()
-        }
     }
 
     private fun updatePiConfig(host: String, port: Int) {
@@ -519,213 +551,26 @@ class MainActivity : ComponentActivity() {
     private fun testPiConnection() {
         val host = uiState.value.routePlanner.piHost
         val port = uiState.value.routePlanner.piPort
-        piCommunicator.testConnection(host, port)
+        val testPayload = NavigationPayload(
+            type = "TEST_CONNECTION",
+            instruction = "Testing connection to Raspberry Pi.",
+            distanceMeters = 0f,
+            remainingDistanceMeters = 0f,
+            currentNode = "Phone",
+            nextNode = "Raspberry Pi",
+            heading = uiState.value.headingDegrees,
+        )
+        piCommunicator.sendNavigationEvent(host, port, testPayload)
     }
 
     private fun sendEventToPi(payload: NavigationPayload) {
-        val movement = uiState.value.movementTest
-        val event = payload.copy(
-            stepCount = payload.stepCount ?: movement.stepCount,
-            motionState = payload.motionState ?: movement.motionState,
-        )
         val host = uiState.value.routePlanner.piHost
         val port = uiState.value.routePlanner.piPort
-        piCommunicator.sendNavigationEvent(host, port, event)
-        // Also broadcast to curl /events SSE stream
-        httpServer?.broadcastEvent(event)
-    }
-
-    private fun sendNavigationSnapshot() {
-        val planner = uiState.value.routePlanner
-        val route = planner.calculatedRoute ?: return
-        val routeId = planner.routeId ?: return
-        piCommunicator.sendNavigationSnapshot(
-            planner.piHost,
-            planner.piPort,
-            route,
-            routeId,
-            planner.currentStepIndex,
-            planner.distanceWalkedOnCurrentStep,
-            planner.remainingRouteDistanceMeters,
-            planner.isNavigating,
-            planner.isPaused,
-            uiState.value.movementTest.stepCount,
-            uiState.value.movementTest.motionState,
-        )
-    }
-
-    private fun startPhoneSensors(requestPermission: Boolean = false) {
-        sensorTracker?.start(windowManager.defaultDisplay.rotation)
-        if (
-            requestPermission &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED
-        ) {
-            activityRecognitionPermissionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
-        }
-    }
-
-    private fun startHttpServer() {
-        val server = AppHttpServer(
-            port = 8080,
-            onNavigate = { start, destination ->
-                val resolvedStart = IndoorMapRepository.resolveLocation(start) ?: start
-                val resolvedDest  = IndoorMapRepository.resolveLocation(destination) ?: destination
-
-                // Route calculation is pure (no UI) — safe on background thread
-                val route = IndoorMapRepository.calculateShortestPath(resolvedStart, resolvedDest)
-                val routeId = route?.let { java.util.UUID.randomUUID().toString() }
-
-                // All UI state mutations and navigation must run on the main thread.
-                // Use CountDownLatch so this background thread blocks until main-thread
-                // work finishes, then returns the route to AppHttpServer for the HTTP reply.
-                val latch = java.util.concurrent.CountDownLatch(1)
-                var navigationStarted = false
-                runOnUiThread {
-                    try {
-                        // Update dropdowns with resolved locations
-                        updateState {
-                            copy(
-                                selectedTab = 2,
-                                routePlanner = routePlanner.copy(
-                                    selectedStartNodeId = resolvedStart,
-                                    selectedDestNodeId  = resolvedDest,
-                                ),
-                            )
-                        }
-                        if (route != null && routeId != null) {
-                            updateState {
-                                copy(
-                                    routePlanner = routePlanner.copy(
-                                        calculatedRoute = route,
-                                        routeId = routeId,
-                                        isNavigating = false,
-                                        isPaused = false,
-                                        currentStepIndex = 0,
-                                        distanceWalkedOnCurrentStep = 0f,
-                                        remainingRouteDistanceMeters = route.totalDistanceMeters,
-                                        expectedHeadingDegrees = route.steps.firstOrNull()?.headingDegrees,
-                                        offRouteWarning = null,
-                                    ),
-                                )
-                            }
-                            piCommunicator.sendRouteReady(
-                                uiState.value.routePlanner.piHost,
-                                uiState.value.routePlanner.piPort,
-                                route,
-                                routeId,
-                            )
-                            // Auto-start navigation immediately
-                            beginNavigation()
-                            navigationStarted = uiState.value.routePlanner.isNavigating
-                        }
-                    } finally {
-                        latch.countDown()
-                    }
-                }
-                val completed = latch.await(10, java.util.concurrent.TimeUnit.SECONDS)
-                NavigationStartResult(
-                    route = route,
-                    navigationStarted = completed && navigationStarted,
-                    routeId = routeId,
-                    message = if (completed && navigationStarted) null else "Android could not start navigation",
-                )
-            },
-            onSetStart = { start ->
-                val resolved = IndoorMapRepository.resolveLocation(start) ?: start
-                val exists = IndoorMapRepository.nodes.any { it.id == resolved }
-                if (exists) {
-                    val latch = java.util.concurrent.CountDownLatch(1)
-                    runOnUiThread {
-                        updateState { copy(routePlanner = routePlanner.copy(selectedStartNodeId = resolved)) }
-                        latch.countDown()
-                    }
-                    latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-                    true
-                } else false
-            },
-            onSetDestination = { destination ->
-                val resolved = IndoorMapRepository.resolveLocation(destination) ?: destination
-                val exists = IndoorMapRepository.nodes.any { it.id == resolved }
-                if (exists) {
-                    val latch = java.util.concurrent.CountDownLatch(1)
-                    runOnUiThread {
-                        updateState { copy(routePlanner = routePlanner.copy(selectedDestNodeId = resolved)) }
-                        latch.countDown()
-                    }
-                    latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-                    true
-                } else false
-            },
-            onCalculateRoute = {
-                val latch = java.util.concurrent.CountDownLatch(1)
-                runOnUiThread { calculateRoute(); latch.countDown() }
-                latch.await(10, java.util.concurrent.TimeUnit.SECONDS)
-                uiState.value.routePlanner.calculatedRoute
-            },
-            onStartNavigation = {
-                val latch = java.util.concurrent.CountDownLatch(1)
-                runOnUiThread { startNavigation(); latch.countDown() }
-                latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-                uiState.value.routePlanner.isNavigating
-            },
-            onPauseNavigation = {
-                val latch = java.util.concurrent.CountDownLatch(1)
-                runOnUiThread { pauseNavigation(); latch.countDown() }
-                latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-            },
-            onResumeNavigation = {
-                val latch = java.util.concurrent.CountDownLatch(1)
-                runOnUiThread { resumeNavigation(); latch.countDown() }
-                latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-            },
-            onCancelNavigation = {
-                val latch = java.util.concurrent.CountDownLatch(1)
-                runOnUiThread { cancelNavigation(); latch.countDown() }
-                latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-            },
-            onGetStatus = {
-                // Read-only snapshot — safe from any thread via volatile snapshot read
-                val planner = uiState.value.routePlanner
-                val route = planner.calculatedRoute
-                val currentStep = route?.steps?.getOrNull(planner.currentStepIndex)
-                JSONObject().apply {
-                    put("is_navigating", planner.isNavigating)
-                    put("is_paused", planner.isPaused)
-                    put("start", planner.selectedStartNodeId)
-                    put("destination", planner.selectedDestNodeId)
-                    put("current_step_index", planner.currentStepIndex)
-                    put("total_steps", route?.steps?.size ?: 0)
-                    put("remaining_distance_meters", planner.remainingRouteDistanceMeters.toDouble())
-                    put("current_instruction", currentStep?.instruction ?: "")
-                    put("current_location", currentStep?.targetNodeName ?: planner.selectedStartNodeId)
-                    put("next_location", route?.steps?.getOrNull(planner.currentStepIndex + 1)?.targetNodeName ?: planner.selectedDestNodeId)
-                    put("heading_degrees", uiState.value.headingDegrees?.toDouble() ?: JSONObject.NULL)
-                    put("pi_connected", planner.piConnectionStatus == "Connected")
-                    put("phone_ip", planner.phoneIpAddress)
-                    put("phone_port", planner.phoneServerPort)
-                }
-            },
-            onLogMessage = { message ->
-                runOnUiThread {
-                    updateState {
-                        copy(
-                            routePlanner = routePlanner.copy(
-                                lastPiResponse = message,
-                            ),
-                        )
-                    }
-                }
-            },
-        )
-        httpServer = server
-        server.start()
+        piCommunicator.sendNavigationEvent(host, port, payload)
     }
 
     private fun onLocalSpeakInstruction(text: String) {
-        // Log instruction locally; primary TTS is handled by Pi
         if (ttsReady) {
-            // Optional local feedback when debugging
             tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "local-nav")
         }
     }
@@ -811,7 +656,7 @@ class MainActivity : ComponentActivity() {
             }
             cameraView = view
             if (activityResumed) view.onResume()
-            startPhoneSensors()
+            sensorTracker?.start(windowManager.defaultDisplay.rotation)
             updateState {
                 copy(
                     status = "Tracking active",
@@ -833,7 +678,7 @@ class MainActivity : ComponentActivity() {
         try {
             session.resume()
             cameraView?.onResume()
-            startPhoneSensors()
+            sensorTracker?.start(windowManager.defaultDisplay.rotation)
             updateState { copy(status = "Tracking active", isTracking = true, message = null) }
         } catch (error: SecurityException) {
             handleArFailure("Camera access is no longer available.")
@@ -843,7 +688,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startSensorOnlyMode(message: String? = null) {
-        startPhoneSensors()
+        sensorTracker?.start(windowManager.defaultDisplay.rotation)
+        movementDetector.startTest()
         updateState {
             copy(
                 status = "Tracking active",
@@ -869,7 +715,8 @@ class MainActivity : ComponentActivity() {
 
     private fun stopTracking() {
         cameraView?.onPause()
-        if (!uiState.value.routePlanner.isNavigating) sensorTracker?.stop()
+        sensorTracker?.stop()
+        movementDetector.stopTest()
         runCatching { arSession?.pause() }
         arSession?.close()
         arSession = null
@@ -887,6 +734,7 @@ class MainActivity : ComponentActivity() {
                 poseY = null,
                 poseZ = null,
                 isTracking = false,
+                routePlanner = routePlanner.copy(isNavigating = false, isPaused = false),
                 message = null,
             )
         }
@@ -918,9 +766,5 @@ class MainActivity : ComponentActivity() {
         is UnavailableApkTooOldException -> "Update Google Play Services for AR and try again."
         is UnavailableSdkTooOldException -> "Update this app to a newer ARCore SDK."
         else -> "ARCore could not start: ${error.message ?: error.javaClass.simpleName}"
-    }
-
-    companion object {
-        private const val MAX_HANDLED_COMMANDS = 512
     }
 }

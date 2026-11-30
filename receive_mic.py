@@ -1,7 +1,7 @@
 import socket
 import subprocess
 
-SINK = "bluez_sink.18_95_52_A7_28_7D.a2dp_sink"
+SINK = "bluez_sink.3A_A3_5F_D3_CE_99.a2dp_sink"
 
 player = subprocess.Popen([
     "pacat", "--playback", "--raw",
